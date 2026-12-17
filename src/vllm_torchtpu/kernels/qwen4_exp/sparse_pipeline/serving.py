@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Target TP8 QSA over the framework's native, optionally paired FP8 pool."""
+
+from collections.abc import Callable
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+
+from ..pooled_qsa import select_blocks
+from ..qsa_rpa import selected_tokens
+from ..request_types import short_request_prefix_tokens
+from . import (
+    Weights,
+    attend,
+    attention,
+    kv_prefill,
+    project_output,
+    qsa_layer,
+    qsa_prefill,
+    query_gate,
+)
+from .cache import page_size
+from .qsa_contiguous_prefill import (
+    DENSE_HISTORY_LIMIT,
+    MASK_LIMIT,
+    dense_history,
+)
+
+
+def tp8_qsa_step(
+    hidden,
+    wqg,
+    wk,
+    wv,
+    wi,
+    wo,
+    nq,
+    nk,
+    niq,
+    nik,
+    positions,
+    trig,
+    pool,
+    starts,
+    context,
+    ring_ids,
+    main_table,
+    compressed_table,
+    qg_scale=None,
+    key_scale=None,
+    value_scale=None,
+    index_scale=None,
+    output_scale=None,
+    *,
+    compress_ratio,
+    token_topk,
+    norm_eps,
+    rotary_dim,
+    k_scale=1.0,
+    v_scale=1.0,
+    compressed_slot=0,
+    main_slot=-1,
+    max_query_len=1,
+    mask_max_len=MASK_LIMIT,
+):
+    """All ranks see all requests. The caller reduces the O-projection once."""
+    if (compress_ratio, token_topk, norm_eps, rotary_dim) != (4, 2048, 1e-6, 64):
+        raise ValueError("Unsupported TP8 QSA indexer or rotary geometry")
+    tokens = len(hidden)
+    main = main_table.reshape(len(context), -1)
+    comp = compressed_table.reshape(len(context), -1)
+    ring = ring_ids.reshape(len(context), -1)[:, 0]
+    weights = Weights(wqg, wk, wv, wi, wo, nq, nk, niq, nik)
+    scales = (qg_scale, key_scale, value_scale, index_scale, output_scale)
+    weights.validate(scales)
+    size = page_size(pool)
+    common = dict(k_scale=k_scale, v_scale=v_scale, main_slot=main_slot)
+    writes = dict(**common, compressed_slot=compressed_slot)
+    limit = min(262144, min(main.shape[1], comp.shape[1]) * size, len(trig))
+
+    custom_limits = mask_max_len != MASK_LIMIT
+    prefill_batch = tokens > len(context) * max_query_len
+    split_long = prefill_batch and limit > mask_max_len and not custom_limits
+
+    def packed(cache):
+        # All requests write the same grouped layout, including partial
+        # groups at a cached prefix or a packed request boundary.
+        cache, iq, req, lengths = kv_prefill.project_and_write(
+            hidden,
+            weights.kv,
+            positions,
+            trig,
+            cache,
+            starts,
+            context,
+            ring,
+            main,
+            comp,
+            scales=scales[1:4],
+            max_query_len=max_query_len,
+            **writes,
+        )
+
+        def long_prefill(cache):
+            # Reuse the same updated pool for all chunks. A split through a
+            # request advances its context but never resets the causal mask.
+            ys, ids = [], []
+            for base in range(0, tokens, 8192):
+                stop = min(base + 8192, tokens)
+                rows = slice(base, stop)
+                offsets = jnp.clip(starts - base, 0, stop - base)
+                past = context + jnp.clip(base - starts[:-1], 0, jnp.diff(starts))
+                scores = kv_prefill.packed_scores(
+                    iq[rows],
+                    cache,
+                    comp,
+                    offsets,
+                    past,
+                    capacity=pl.cdiv(limit, 4),
+                    slot=compressed_slot,
+                )
+                _, y, chosen = attend(
+                    hidden[rows],
+                    weights,
+                    positions[rows],
+                    trig,
+                    cache,
+                    scores,
+                    lengths[rows] // 4,
+                    lengths[rows],
+                    offsets,
+                    past,
+                    main,
+                    scales=scales,
+                    **common,
+                )
+                ys.append(y)
+                ids.append(chosen)
+            return cache, jnp.concatenate(ys), jnp.concatenate(ids)
+
+        def mixed(cache):
+            # Bound short-path metadata by the live dispatch range even
+            # when the server has allocated a full 256K page table.
+            cols = pl.cdiv(mask_max_len, size) if split_long else main.shape[1]
+            blocks = select_blocks(
+                iq,
+                cache,
+                lengths,
+                comp[:, :cols],
+                req,
+                starts,
+                context,
+                ratio=4,
+                block_topk=512,
+                slot=compressed_slot,
+                max_query_len=max_query_len,
+            )
+            q, g = query_gate(hidden, wqg, nq, positions, trig, scale=qg_scale)
+            capacity = len(context) * max_query_len
+            if tokens > max(128, capacity) and output_scale is None:
+                # Short rows consume the same four-token cache as prefill.
+                # Clipping starts removes whole requests without shifting Q/G,
+                # copying cache pages or expanding the table to T rows.
+                prefix = short_request_prefix_tokens(starts, capacity)
+                live = jnp.arange(capacity) < prefix
+                short_output = attention.qsa(
+                    q[:capacity],
+                    g[:capacity],
+                    blocks[:capacity],
+                    jnp.where(live, lengths[:capacity], 0),
+                    main[req[:capacity]],
+                    cache,
+                    **common,
+                )
+                y, cache = qsa_prefill(
+                    q,
+                    g,
+                    blocks,
+                    jnp.maximum(starts, prefix),
+                    context,
+                    main[:, :cols],
+                    cache,
+                    wo,
+                    mask_max_len=mask_max_len,
+                    **common,
+                )
+                short_output = project_output(short_output, wo, None)
+                y = y.at[:capacity].set(
+                    jnp.where(live[:, None], short_output, y[:capacity])
+                )
+                return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+            heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
+            y = project_output(heads, wo, output_scale)
+            return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+
+        if split_long:
+            return jax.lax.cond(
+                jnp.any(lengths > mask_max_len), long_prefill, mixed, cache
+            )
+        return mixed(cache)
+
+    def prefill(cache, width=tokens, *, past=None, dense=False):
+        end = width if past is None else limit
+        if dense:
+            end = min(limit, DENSE_HISTORY_LIMIT + tokens)
+        pages = pl.cdiv(end, size)
+        cache, y, ids = qsa_layer(
+            hidden[:width],
+            weights,
+            trig,
+            cache,
+            main[:1, :pages],
+            comp[:1, :pages],
+            ring[:1],
+            end_position=end,
+            start_position=past,
+            stream_dense=dense,
+            scales=scales,
+            **writes,
+        )
+        extra = ((0, tokens - width), (0, 0))
+        return cache, jnp.pad(y, extra), jnp.pad(ids, extra, constant_values=-1)
+
+    # One transfer per 128-token tile requires a page-aligned tile origin.
+    # The runtime prefix may be anywhere in the allocated page table.
+    if tokens % 1024 or tokens > limit or tokens > 16384 or custom_limits:
+        return packed(pool)
+    single = (starts[0] == 0) & (starts[1] == starts[-1])
+    idx = jnp.arange(tokens, dtype=jnp.int32)
+    single &= jnp.all((idx >= starts[1]) | (positions == context[0] + idx))
+    fresh = single & (context[0] == 0)
+    mode = jnp.where(fresh & (starts[1] == tokens), 1, 0)
+    paths: list[Callable] = [packed, prefill]
+    if tokens in (4096, 8192):
+        width = 3 * tokens // 4
+        mode = jnp.where(fresh & (starts[1] == width), len(paths), mode)
+        paths.append(lambda c: prefill(c, width))
+    if limit > tokens:
+        cached = single & (starts[1] == tokens) & (context[0] > 0)
+        cached &= (context[0] % 128 == 0) & (context[0] <= limit - tokens)
+        mode = jnp.where(cached, len(paths), mode)
+        paths.append(lambda c: prefill(c, past=context[0]))
+        if (
+            tokens == 8192
+            and size % 256 == 0
+            and output_scale is None
+            and limit >= 16384
+        ):
+            mode = jnp.where(cached & dense_history(context[0]), len(paths), mode)
+            paths.append(lambda c: prefill(c, past=context[0], dense=True))
+    return jax.lax.switch(mode, paths, pool)

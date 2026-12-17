@@ -99,12 +99,18 @@ def produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim, trig_rows=
 def produce(
     qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim
 ):
-    head_dim, index_dim = nq.shape[0], niq.shape[0]
+    head_dim = nq.shape[0]
     qgate = qgate.reshape(len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim)
     q = main_rope(
         gemma_norm(qgate[..., :head_dim], nq, norm_eps), positions, trig, rotary_dim
     )
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
+    iq, raw = produce_index(index_qk, niq, positions, trig, norm_eps, rotary_dim)
+    return q, key, value, qgate[..., head_dim:], iq, raw
+
+
+def produce_index(index_qk, niq, positions, trig, norm_eps, rotary_dim):
+    index_dim = niq.shape[0]
     index_heads = index_qk.shape[1] // index_dim - 1
     iq = index_rope(
         gemma_norm(
@@ -116,7 +122,7 @@ def produce(
         trig,
         rotary_dim,
     )
-    return q, key, value, qgate[..., head_dim:], iq, index_qk[:, -index_dim:]
+    return iq, index_qk[:, -index_dim:]
 
 
 def _token_metadata(count, starts, context, slots=None):

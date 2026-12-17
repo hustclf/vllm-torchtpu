@@ -1687,6 +1687,7 @@ def qsa_cache_writes(
     compressed_dcp: tuple[jax.Array, int] | None = None,
     write_indexer: bool = True,
     uniform_rows: int = 0,
+    token_packed_main: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """One QSA layer's cache writes for a step's tokens: main K/V, the completed groups'
     compressed keys, ring rows and tags. Returns ``(pool, req, logical, valid)``.
@@ -1731,22 +1732,44 @@ def qsa_cache_writes(
         owner = (logical // pool.shape[1]) % size
         main_valid = valid & (owner == rank.reshape(()).astype(owner.dtype))
     page = jnp.where(main_valid, main_table[req, logical // span], len(pool))
-    fp8 = pool.dtype == jnp.float8_e4m3fn
-    rows_packed = pack_rows(k, v, fp8=fp8, k_scale=k_scale, v_scale=v_scale)
-    slot_kw = {"slot": main_slot} if main_slot >= 0 else {}
-    if not write_indexer:
-        pool = write_main_cache(pool, rows_packed, page, logical, main_valid, **slot_kw)
-        return pool, req, logical, valid
-    # Decode/verify-sized steps only; prefill keeps the bulk tile writers.
-    fused = (
-        envs.VLLM_TPU_QSA_FUSED_KV_WRITE
-        and len(k) <= len(context) * max_query_len
-        and fused_write_supported(
-            pool, len(k), len(ring_ids), main_slot if main_slot >= 0 else None
+    if token_packed_main:
+        # TP8 owns component rows containing four consecutive tokens.
+        # The fused RPA writer below assumes a different per-token layout.
+        from .sparse_pipeline.cache import write_tokens
+
+        pool = write_tokens(
+            pool,
+            k,
+            v,
+            page,
+            logical,
+            main_slot,
+            k_scale,
+            v_scale,
+            requests=len(context),
         )
-    )
-    if not fused:
-        pool = write_main_cache(pool, rows_packed, page, logical, main_valid, **slot_kw)
+        fused_rows = None
+    else:
+        fp8 = pool.dtype == jnp.float8_e4m3fn
+        rows_packed = pack_rows(k, v, fp8=fp8, k_scale=k_scale, v_scale=v_scale)
+        slot_kw = {"slot": main_slot} if main_slot >= 0 else {}
+        if (
+            write_indexer
+            and envs.VLLM_TPU_QSA_FUSED_KV_WRITE
+            and len(k) <= len(context) * max_query_len
+            and fused_write_supported(
+                pool, len(k), len(ring_ids), main_slot if main_slot >= 0 else None
+            )
+        ):
+            fused_rows = rows_packed
+        else:
+            fused_rows = None
+            pool = write_main_cache(
+                pool, rows_packed, page, logical, main_valid, **slot_kw
+            )
+    if not write_indexer:
+        return pool, req, logical, valid
+    fused = fused_rows is not None
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ring_elements = ring_rows * raw.shape[-1]
     # A RING_DMA_BATCH override keeps the ring reads on the batched reader.
@@ -1776,7 +1799,7 @@ def qsa_cache_writes(
         rows_are_slots=fused or envs.VLLM_TPU_QSA_RING_SELECT,
     )
     ids = jnp.where(active, ring_ids, 0)
-    if fused:
+    if fused_rows is not None:
         pair, write, mask, values = compressed_pairs(
             pool,
             completed,
@@ -1792,9 +1815,9 @@ def qsa_cache_writes(
         )
         pool = fused_layer_write(
             pool,
-            main_rows=main_slot_rows(rows_packed, main_slot)
+            main_rows=main_slot_rows(fused_rows, main_slot)
             if main_slot > 0
-            else rows_packed,
+            else fused_rows,
             main_page=page,
             main_offset=main_logical,
             main_valid=main_valid,
@@ -1947,7 +1970,7 @@ def _pooled_qsa(
         main_slot=main_slot,
         max_query_len=max_query_len,
         dcp=dcp,
-        **({"compressed_dcp": dcp} if compressed_dcp else {}),
+        compressed_dcp=dcp if compressed_dcp else None,
         write_indexer=write_indexer,
         uniform_rows=uniform_rows,
     )
