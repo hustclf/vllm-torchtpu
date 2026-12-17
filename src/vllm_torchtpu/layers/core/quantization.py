@@ -55,6 +55,14 @@ E8M0_MAX_EXP = 127
 FP8_E4M3_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 
 
+def quantize_fp8_columns(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`w [..., K, N]` as FP8 E4M3 with per-column (`N`) f32 scales `[..., N]`."""
+    wf = w.float()
+    amax = wf.abs().amax(dim=-2)
+    scale = torch.where(amax > 0, amax / FP8_E4M3_MAX, torch.ones_like(amax))
+    return (wf / scale.unsqueeze(-2)).to(torch.float8_e4m3fn), scale
+
+
 def dtype_max(dtype: jnp.dtype) -> float:
     info = jnp.iinfo(dtype) if jnp.issubdtype(dtype, jnp.integer) else jnp.finfo(dtype)
     return float(info.max)

@@ -374,7 +374,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=prefix + ".mlp.shared_expert",
             )
         self.attn_out_full = None
-        if index < t.num_hidden_layers and sp.exit_all_to_all_enabled(tp.world_size):
+        if (
+            index < t.num_hidden_layers
+            and sp.exit_all_to_all_enabled(tp.world_size)
+            and (
+                self.layer_type == "linear_attention" or not self.self_attn.tp8_pipeline
+            )
+        ):
             # Replicated copy of the attention block's TP-sliced output projection
             # for sequence-parallel steps (QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL),
             # with the prefix, quantization and dtype of the projection it copies.

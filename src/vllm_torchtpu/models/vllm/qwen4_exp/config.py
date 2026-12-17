@@ -609,6 +609,19 @@ def validate_config(cfg):
         )
     from .pool_layout import MAIN_KV_DCP_ENV, main_kv_dcp
 
+    if envs.VLLM_TPU_QSA_TP8:
+        if (
+            tp != 8
+            or not use_unified_pool()
+            or main_kv_dcp() > 1
+            or c.cache_dtype not in ("fp8", "fp8_e4m3")
+        ):
+            raise ValueError("TP8 QSA needs eight ranks, a unified FP8 pool and no DCP")
+        # The native megakernel assumes token-major KV and unpacked weights.
+        mk = str(envs.VLLM_TPU_MEGAKERNEL or "").strip().lower()
+        if mk not in ("", "0", "false", "off"):
+            raise ValueError("TP8 QSA prefill requires VLLM_TPU_MEGAKERNEL to be off")
+
     # The QSA main-KV split over TP rank pairs is this model's own path (vLLM's
     # decode_context_parallel_size stays 1, rejected above): it shards the
     # unified pool's main-KV pages, so it needs that pool and pairs of ranks.

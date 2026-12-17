@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import build_qsa_op
 from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.quantization import quantize_fp8_columns
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -206,19 +207,48 @@ class Qwen4ExpPooledQSABackend(PallasAttentionBackend):
         return (KVCacheLayout.BLHNC,)
 
 
-class _Indexer(nn.Module):
-    def __init__(self, config, prefix):
+class _PackedProjection(nn.Module):
+    """One input-major projection shard for TP8 prefill."""
+
+    weight_scale: torch.Tensor | None
+
+    def __init__(self, inputs: int, outputs: int, *, fp8: bool):
         super().__init__()
-        self.index_qk_proj = ReplicatedLinear(
-            config.hidden_size,
-            (config.indexer_n_heads + config.indexer_kv_heads)
-            * config.indexer_head_dim,
-            bias=False,
-            params_dtype=torch.bfloat16,
-            quant_config=None,
-            prefix=prefix + ".index_qk_proj",
-            return_bias=False,
-            disable_tp=True,
+        dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        self.weight = nn.Parameter(
+            torch.empty((inputs, outputs), dtype=dtype), requires_grad=False
+        )
+        self.register_buffer(
+            "weight_scale",
+            torch.empty(outputs, dtype=torch.float32) if fp8 else None,
+            persistent=False,
+        )
+
+    def load_projection(self, checkpoint: torch.Tensor) -> None:
+        weight = checkpoint.T
+        if self.weight_scale is not None:
+            weight, scale = quantize_fp8_columns(weight)
+            self.weight_scale.copy_(scale.contiguous())
+        self.weight.copy_(weight.contiguous())
+
+
+class _Indexer(nn.Module):
+    def __init__(self, config, prefix, *, tp8_pipeline=False, dense_fp8=False):
+        super().__init__()
+        self.index_qk_proj = (
+            _PackedProjection(2560, 640, fp8=dense_fp8)
+            if tp8_pipeline
+            else ReplicatedLinear(
+                config.hidden_size,
+                (config.indexer_n_heads + config.indexer_kv_heads)
+                * config.indexer_head_dim,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                prefix=prefix + ".index_qk_proj",
+                return_bias=False,
+                disable_tp=True,
+            )
         )
         self.q_layernorm = GemmaRMSNorm(
             config.indexer_head_dim, eps=config.rms_norm_eps
@@ -281,9 +311,10 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
     With VLLM_TPU_QSA_INDEXER_SHARD (pooled only) each TP rank scores 1/TP of
     the compressed keys and the ranks merge their candidates.
 
-    Checkpoint names are relative to ``...self_attn.``. No quant_config enters
-    these BF16 projections. Typed cache tensors stay owned by Task4's manager;
-    the custom op donates state then copy_ makes writes visible to that owner.
+    Checkpoint names are relative to ``...self_attn.``. TP8 optionally packs
+    BF16 shards with the whole-step dense FP8 quantizer at load time.
+    The cache manager owns the typed tensors. The custom op donates state
+    and copies updates back to the same owner.
     Profiling/capture uses explicitly bound scratch owners and shared metadata.
     """
 
@@ -308,6 +339,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         super().__init__()
         if not 0 <= tp_rank < tp_size:
             raise ValueError("QSA requires an in-range TP rank")
+        self.tp8_pipeline = (
+            envs.VLLM_TPU_QSA_TP8 and pooled and not prefix.startswith("mtp.")
+        )
+        # Prefill keeps BF16 checkpoint shards unless explicitly quantized.
+        self.dense_fp8 = self.tp8_pipeline and envs.VLLM_TPU_QSA_TP8_FP8
         self.tp_rank, self.tp_size, self.prefix = tp_rank, tp_size, prefix
         self.pooled = pooled
         # Tokens a decoding request carries per step (num_speculative_tokens
@@ -336,52 +372,77 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # Set by a module whose graph is traced once for every token bucket (the
         # MTP draft): ops must not choose their structure by the token count.
         self.single_graph = False
-        kv_size = min(tp_size, self.total_num_kv_heads)
-        kv_rank = tp_rank // max(tp_size // self.total_num_kv_heads, 1)
+        if self.tp8_pipeline and not (
+            self.fp8_kv
+            and (tp_size, self.total_num_heads, self.total_num_kv_heads) == (8, 24, 2)
+            and (self.hidden_size, self.num_heads, self.num_kv_heads, self.head_dim)
+            == (2560, 3, 1, 256)
+            and (self.index_n_heads, self.index_head_dim, config.indexer_kv_heads)
+            == (4, 128, 1)
+            and (self.compress_ratio, self.token_topk) == (4, 2048)
+            and int(self.head_dim * config.partial_rotary_factor) == 64
+            and config.rms_norm_eps == 1e-6
+        ):
+            raise ValueError(
+                "TP8 QSA requires eight ranks, Qwen3.8 geometry and FP8 KV"
+            )
         with torch.device(device or "cpu"), set_default_torch_dtype(torch.bfloat16):
-            self.q_proj = ColumnParallelLinear(
-                self.hidden_size,
-                2 * self.total_num_heads * self.head_dim,
-                bias=False,
-                params_dtype=torch.bfloat16,
-                quant_config=None,
-                prefix=prefix + ".q_proj",
-                return_bias=False,
-                tp_rank=tp_rank,
-                tp_size=tp_size,
-            )
-            for name in ("k_proj", "v_proj"):
-                setattr(
-                    self,
-                    name,
-                    ColumnParallelLinear(
-                        self.hidden_size,
-                        self.total_num_kv_heads * self.head_dim,
-                        bias=False,
-                        params_dtype=torch.bfloat16,
-                        quant_config=None,
-                        prefix=prefix + "." + name,
-                        return_bias=False,
-                        tp_rank=kv_rank,
-                        tp_size=kv_size,
-                    ),
+            if self.tp8_pipeline:
+                self.q_proj = _PackedProjection(2560, 1536, fp8=self.dense_fp8)
+                self.k_proj = _PackedProjection(2560, 256, fp8=self.dense_fp8)
+                self.v_proj = _PackedProjection(2560, 256, fp8=self.dense_fp8)
+                self.o_proj = _PackedProjection(768, 2560, fp8=self.dense_fp8)
+            else:
+                kv_size = min(tp_size, self.total_num_kv_heads)
+                kv_rank = tp_rank // max(tp_size // self.total_num_kv_heads, 1)
+                self.q_proj = ColumnParallelLinear(
+                    self.hidden_size,
+                    2 * self.total_num_heads * self.head_dim,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix=prefix + ".q_proj",
+                    return_bias=False,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
                 )
-            # Upstream RowParallelLinear cannot take explicit TP geometry.
-            # Reuse its constituent mechanisms: local unquantized linear and
-            # the same TP reduction; loader slices columns exactly once.
-            self.o_proj = ReplicatedLinear(
-                self.num_heads * self.head_dim,
-                self.hidden_size,
-                bias=False,
-                params_dtype=torch.bfloat16,
-                quant_config=None,
-                prefix=prefix + ".o_proj",
-                return_bias=False,
-                disable_tp=True,
-            )
+                for name in ("k_proj", "v_proj"):
+                    setattr(
+                        self,
+                        name,
+                        ColumnParallelLinear(
+                            self.hidden_size,
+                            self.total_num_kv_heads * self.head_dim,
+                            bias=False,
+                            params_dtype=torch.bfloat16,
+                            quant_config=None,
+                            prefix=prefix + "." + name,
+                            return_bias=False,
+                            tp_rank=kv_rank,
+                            tp_size=kv_size,
+                        ),
+                    )
+                # Upstream RowParallelLinear cannot take explicit TP geometry.
+                # Reuse its constituent mechanisms: local unquantized linear and
+                # the same TP reduction; loader slices columns exactly once.
+                self.o_proj = ReplicatedLinear(
+                    self.num_heads * self.head_dim,
+                    self.hidden_size,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix=prefix + ".o_proj",
+                    return_bias=False,
+                    disable_tp=True,
+                )
             self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-            self.indexer = _Indexer(config, prefix + ".indexer")
+            self.indexer = _Indexer(
+                config,
+                prefix + ".indexer",
+                tp8_pipeline=self.tp8_pipeline,
+                dense_fp8=self.dense_fp8,
+            )
         self.register_buffer(
             "rope_cache",
             make_rope_cache(
@@ -391,7 +452,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             ).to(device=device),
             persistent=False,
         )
-        self.token_shard = self._token_shard_mode(tp_size, pooled, max_num_seqs)
+        self.token_shard = not self.tp8_pipeline and self._token_shard_mode(
+            tp_size, pooled, max_num_seqs
+        )
         # VLLM_TPU_QSA_MAIN_KV_DCP: target layers split their main KV over TP
         # rank pairs sharing a KV head; the MTP draft keeps whole pages unless
         # VLLM_TPU_QSA_MTP_KV_DCP splits it the same way.
@@ -415,8 +478,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         )
         # VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD: the token-sharded
         # indexer ops for the replicated backbone's prefill graph too.
-        self.replicated_token_shard = self._replicated_token_shard_mode(
-            tp_size, pooled, prefix
+        self.replicated_token_shard = (
+            not self.tp8_pipeline
+            and self._replicated_token_shard_mode(tp_size, pooled, prefix)
         )
         if self.token_shard or self.decode_token_shard or self.replicated_token_shard:
             # The rank as an operand of the token-sharded indexer, so every
@@ -493,7 +557,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         return active
 
     def _attach_union_probe(self, pool) -> None:
-        """VLLM_TPU_QSA_PREFILL_UNION_PROBE (debug, log-only): buffers for ``union_probe``."""
+        """Allocate debug buffers for VLLM_TPU_QSA_PREFILL_UNION_PROBE."""
         from vllm.config import get_current_vllm_config
 
         from vllm_torchtpu.models.vllm.qwen4_exp import union_probe
@@ -533,6 +597,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
             build_pooled_qsa_op,
             build_pooled_qsa_rows_op,
+            build_tp8_qsa_op,
         )
 
         name, slot = compressed_owner or (self.prefix + ".compressed_k", 0)
@@ -551,6 +616,21 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             keywords["compressed_slot"] = slot
         if main_slot >= 0:
             keywords["main_slot"] = main_slot
+        self._select_keywords = keywords
+        self.main_slot = max(main_slot, 0)
+        if self.tp8_pipeline:
+            if main_slot not in (-1, 0, 1) or pool.shape[1] % 128:
+                raise ValueError(
+                    "TP8 QSA needs 128-aligned FP8 pages and a valid KV slot"
+                )
+            self._tp8_op = partial(build_tp8_qsa_op(), **keywords)
+            logger.info_once(
+                "TP8 QSA prefill enabled, 3 Q heads and 1 KV head "
+                "per rank, dense FP8=%s, page size %s",
+                self.dense_fp8,
+                pool.shape[1],
+            )
+            return
         self._op = partial(build_pooled_qsa_op(), **keywords)
         self._rows_op = partial(build_pooled_qsa_rows_op(), **keywords)
         self._shared_ops = None
@@ -573,7 +653,6 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # forward (jax_op inspects the step signature, which Dynamo cannot trace),
         # and only when the megakernel is enabled: default serving never
         # registers it.
-        self._select_keywords = keywords
         self._select_op = None
         raw_mk = str(vllm_torchtpu_envs.VLLM_TPU_MEGAKERNEL or "").strip().lower()
         if raw_mk and raw_mk not in ("0", "false", "off"):
@@ -582,7 +661,6 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
 
             self._select_op = partial(build_pooled_qsa_select_op(), **keywords)
-        self.main_slot = max(main_slot, 0)
         self._shard_op = None
         self._shard_select_op = None
         self._token_shard_op = None
@@ -654,7 +732,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 # Under compressed DCP the draft attends the target's selection
                 # only: its own rows indexer would need the pair merge.
                 assert not compressed or self._shared_ops is not None, (
-                    "VLLM_TPU_QSA_COMPRESSED_DCP needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
+                    "VLLM_TPU_QSA_COMPRESSED_DCP needs "
+                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
                 )
                 self._rows_op = draft(False, True)
                 if self._shared_ops is not None:
@@ -837,7 +916,26 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 raise ValueError(f"Invalid BF16 QSA checkpoint tensor: {name}")
             parameter = parameters[name]
             with torch.no_grad():
-                if name in ("q_proj.weight", "k_proj.weight", "v_proj.weight"):
+                if self.tp8_pipeline and weight.ndim == 2:
+                    proj = self.get_submodule(name.removesuffix(".weight"))
+                    assert isinstance(proj, _PackedProjection)
+                    # The checkpoint interleaves Q and gate inside each head.
+                    # Four adjacent TP ranks share one KV head. The indexer
+                    # remains replicated so every rank produces the same IDs.
+                    width = self.num_heads * self.head_dim
+                    if name == "q_proj.weight":
+                        weight = weight.narrow(0, self.tp_rank * 2 * width, 2 * width)
+                    elif name in ("k_proj.weight", "v_proj.weight"):
+                        kv_rank = self.tp_rank // (
+                            self.tp_size // self.total_num_kv_heads
+                        )
+                        weight = weight.narrow(
+                            0, kv_rank * self.head_dim, self.head_dim
+                        )
+                    elif name == "o_proj.weight":
+                        weight = weight.narrow(1, self.tp_rank * width, width)
+                    proj.load_projection(weight)
+                elif name in ("q_proj.weight", "k_proj.weight", "v_proj.weight"):
                     cast(BasevLLMParameter, parameter).weight_loader(parameter, weight)
                 elif name == "o_proj.weight":
                     width = self.num_heads * self.head_dim
@@ -890,6 +988,23 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             bsp.key_norm_bound(),
         )
 
+    def _pooled_metadata(self, metadata):
+        per_layer = cast(
+            dict[str, AttentionMetadata], get_forward_context().attn_metadata
+        )
+        return replace(
+            metadata,
+            state_slots=cast(
+                torch.Tensor, per_layer[self.prefix + ".raw_ring"].block_tables
+            ),
+            main_block_table=cast(
+                torch.Tensor, per_layer[self.main_cache_name].block_tables
+            ),
+            compressed_block_table=cast(
+                torch.Tensor, per_layer[self.compressed_cache_name].block_tables
+            ),
+        )
+
     def forward_with_indices(
         self,
         hidden,
@@ -922,6 +1037,45 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         ``write_sink=False``: leave the MTP draft's shared selection to the
         caller (``write_selection_sink``), which runs a step in token halves.
         """
+        if self.tp8_pipeline:
+            assert output_projection and rows is None and shared is None
+            metadata = self._pooled_metadata(metadata)
+            projections = (
+                self.q_proj,
+                self.k_proj,
+                self.v_proj,
+                self.indexer.index_qk_proj,
+                self.o_proj,
+            )
+            weights = tuple(p.weight for p in projections)
+            scales = (
+                tuple(p.weight_scale for p in projections) if self.dense_fp8 else ()
+            )
+            output, selected = self._tp8_op(
+                hidden,
+                *weights,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.indexer.q_layernorm.weight,
+                self.indexer.k_layernorm.weight,
+                positions,
+                self.rope_cache,
+                *self.cache_owners,
+                metadata.query_start_loc,
+                metadata.context_lens,
+                metadata.state_slots,
+                metadata.main_block_table,
+                metadata.compressed_block_table,
+                *scales,
+                k_scale=self._k_scale_float,
+                v_scale=self._v_scale_float,
+            )
+            if reduce and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            if write_sink:
+                self.write_selection_sink(selected)
+            return output, selected
+
         output, selected = self.attend_with_indices(
             hidden,
             positions,
@@ -975,21 +1129,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             "Task4 must bind real or profiling scratch QSA owners"
         )
         if self.pooled:
-            per_layer = cast(
-                dict[str, AttentionMetadata], get_forward_context().attn_metadata
-            )
-            metadata = replace(
-                metadata,
-                state_slots=cast(
-                    torch.Tensor, per_layer[self.prefix + ".raw_ring"].block_tables
-                ),
-                main_block_table=cast(
-                    torch.Tensor, per_layer[self.main_cache_name].block_tables
-                ),
-                compressed_block_table=cast(
-                    torch.Tensor, per_layer[self.compressed_cache_name].block_tables
-                ),
-            )
+            metadata = self._pooled_metadata(metadata)
         pick_rows = rows is not None and not self.pooled
         op = self._op if rows is None or pick_rows else self._rows_op
         if (
@@ -1109,8 +1249,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
         if getattr(self, "_compressed_dcp", False):
             raise NotImplementedError(
-                "select_for_kernel under VLLM_TPU_QSA_COMPRESSED_DCP: the segment select op "
-                "scores whole compressed rows (the whole-step megakernel supports the split)"
+                "select_for_kernel under VLLM_TPU_QSA_COMPRESSED_DCP: the "
+                "segment select op scores whole compressed rows "
+                "(the whole-step megakernel supports the split)"
             )
         assert self.pooled, "in-kernel QSA attention reads the unified pool"
         per_layer = cast(

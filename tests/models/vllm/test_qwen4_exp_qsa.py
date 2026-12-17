@@ -380,3 +380,61 @@ def test_checkpoint_head_packing_and_kv_replication(tp, rank, monkeypatch):
         assert module.get_auxiliary_cache_specs()["compressed_k"].tokens_per_state == 4
         with pytest.raises(ValueError, match="Missing"):
             module.finalize_weights()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_tp8_checkpoint_is_sharded_before_packing(monkeypatch, fp8):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    # The prefill weight precision has its own switch.
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_DENSE_FP8", not fp8)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8_FP8", fp8)
+    with torch.device("cpu"):
+        model = Qwen4ExpQSA(
+            config=attention_config(),
+            tp_size=8,
+            tp_rank=5,
+            max_model_len=128,
+            cache_dtype="fp8",
+            pooled=True,
+            prefix="model.layers.3.self_attn",
+        )
+        assert (model.tp_rank, model.tp_size) == (5, 8)
+        assert (model.num_heads, model.num_kv_heads) == (3, 1)
+        projections = {
+            "q_proj.weight": (12288, 2560),
+            "k_proj.weight": (512, 2560),
+            "v_proj.weight": (512, 2560),
+            "indexer.index_qk_proj.weight": (640, 2560),
+            "o_proj.weight": (2560, 6144),
+        }
+        params = dict(model.named_parameters())
+        for name, shape in projections.items():
+            storage = params[name].data_ptr()
+            checkpoint = torch.randn(shape, dtype=torch.bfloat16)
+            checkpoint[0].zero_()
+            assert model.load_weights([(name, checkpoint)]) == {name}
+            packed = dict(model.named_parameters())[name]
+            assert packed.data_ptr() == storage
+            assert packed.is_contiguous()
+            if name == "q_proj.weight":
+                checkpoint = checkpoint[5 * 1536 : 6 * 1536]
+            elif name in ("k_proj.weight", "v_proj.weight"):
+                checkpoint = checkpoint[256:]
+            elif name == "o_proj.weight":
+                checkpoint = checkpoint[:, 5 * 768 : 6 * 768]
+            projection = model.get_submodule(name.removesuffix(".weight"))
+            if not fp8:
+                assert packed.dtype == torch.bfloat16
+                assert torch.equal(packed, checkpoint.T)
+                assert projection.weight_scale is None
+                continue
+            assert packed.dtype == torch.float8_e4m3fn
+            assert dict(projection.named_buffers()).keys() == {"weight_scale"}
+            assert projection.weight_scale.dtype == torch.float32
+            scale = checkpoint.float().abs().amax(dim=1) / 448.0
+            scale[scale == 0] = 1.0
+            assert torch.equal(projection.weight_scale, scale)
+            reference = (checkpoint.float() / scale[:, None]).to(torch.float8_e4m3fn)
+            assert torch.equal(packed.T.float(), reference.float())

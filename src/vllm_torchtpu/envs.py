@@ -117,6 +117,8 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_TOPK_STATS: int = 0
     VLLM_TPU_QSA_DECODE_KV_BLOCK: int = 1024
     VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK: int = 256
+    VLLM_TPU_QSA_TP8: bool = False
+    VLLM_TPU_QSA_TP8_FP8: bool = False
     VLLM_TPU_QSA_RING_SELECT: bool = False
     VLLM_TPU_QSA_RING_DMA_BATCH: int = 0
     VLLM_TPU_QSA_COMPRESSED_RUN_WRITE: bool = True
@@ -836,6 +838,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", 256
     ),
+    # Use the three-head QSA pipeline on each target TP8 rank.
+    "VLLM_TPU_QSA_TP8": env_bool("VLLM_TPU_QSA_TP8", default=False),
+    # Explicit W8A16 experiment. Framework prefill uses BF16 dense weights.
+    "VLLM_TPU_QSA_TP8_FP8": env_bool("VLLM_TPU_QSA_TP8_FP8", default=False),
     # Qwen4-exp pooled QSA: request row r owns ring row r, so the indexer
     # update's whole-row ring/tag gathers and final scatter become selects.
     "VLLM_TPU_QSA_RING_SELECT": env_bool("VLLM_TPU_QSA_RING_SELECT", default=False),

@@ -184,6 +184,73 @@ def build_pooled_qsa_op():
 
 
 @functools.cache
+def build_tp8_qsa_op():
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.serving import (
+        MASK_LIMIT,
+        tp8_qsa_step,
+    )
+
+    op = pallas.jax_op(
+        "qwen4_exp::tp8_qsa", tp8_qsa_step, donate_argnums=(12,)
+    )
+
+    @op.register_fake
+    def fake(
+        hidden,
+        wqg,
+        wk,
+        wv,
+        wi,
+        wo,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        qg_scale=None,
+        key_scale=None,
+        value_scale=None,
+        index_scale=None,
+        output_scale=None,
+        *,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+        mask_max_len=MASK_LIMIT,
+    ):
+        return (
+            torch.empty_like(pool),
+            torch.empty_like(hidden),
+            positions.new_empty(
+                (hidden.shape[0], token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    def run(*args, **kwargs):
+        args = list(args)
+        for index in (10, 13, 14, 15, 16, 17):
+            args[index] = args[index].to(torch.int32)
+        updated, output, blocks = op(*args, **kwargs)
+        args[12].copy_(updated)
+        return output, blocks
+
+    return run
+
+
+@functools.cache
 def build_pooled_qsa_select_op() -> Callable[..., tuple[torch.Tensor, ...]]:
     """``build_pooled_qsa_op`` up to the indexer, for an attention computed in the
     Qwen3.8 segment megakernel: returns ``(q, gate, pages, kv_lens)``."""
