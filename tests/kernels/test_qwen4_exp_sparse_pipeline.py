@@ -1038,3 +1038,142 @@ def test_packed_prefill_scores(size):
             np.testing.assert_allclose(got[row, :count], ref[i, :count], atol=1e-5)
             assert np.isneginf(got[row, count]).all()
     assert np.isneginf(got[starts[-1] :]).all()
+
+
+@pytest.mark.parametrize(
+    "cols,expected_width",
+    [(3, 128), (515, 1024), (2051, 3072)],
+)
+def test_packed_scores_smem_row_alignment_and_last_slot(cols, expected_width):
+    """Regression for c32 BoundsCheck on ids.at[31] HBM->SMEM DMA (2051 cols)."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.kv_prefill import (
+        packed_scores,
+    )
+
+    reqs, size = 32, 128
+    q_spec = jax.ShapeDtypeStruct((256, 4, 128), jnp.bfloat16)
+    pool_spec = jax.ShapeDtypeStruct((64, size, 1, 4, 256), jnp.float8_e4m3fn)
+    table_spec = jax.ShapeDtypeStruct((reqs, cols), jnp.int32)
+    starts_spec = jax.ShapeDtypeStruct((reqs + 1,), jnp.int32)
+    ctx_spec = jax.ShapeDtypeStruct((reqs,), jnp.int32)
+    jaxpr = jax.make_jaxpr(partial(packed_scores, capacity=65536, slot=0))(
+        q_spec, pool_spec, table_spec, starts_spec, ctx_spec
+    )
+    calls = [
+        e
+        for e in jaxpr.eqns
+        if e.primitive.name == "pallas_call"
+        and e.params.get("name") == "qsa_tp8_packed_scores"
+    ]
+    assert len(calls) == 1
+    call = calls[0]
+    ids_shape = call.invars[5].aval.shape
+    smem_shape = call.params["grid_spec"].scratch_shapes[0].shape
+    assert ids_shape == (reqs, expected_width)
+    assert smem_shape == (expected_width,)
+    # Even on the last slot r = reqs - 1, DMA end never exceeds ids.size.
+    assert (reqs - 1) * ids_shape[1] + smem_shape[0] == reqs * ids_shape[1]
+
+    if cols == 2051:
+        rng = np.random.default_rng(2051)
+        # Put active tokens in slot 0 and the last slot r = 31, plus speculative
+        # tail tokens pushing context + query_len past capacity * 4.
+        starts = np.zeros(reqs + 1, np.int32)
+        starts[1:32] = 4
+        starts[32] = 20
+        context = np.zeros(reqs, np.int32)
+        context[0] = 128
+        context[31] = 256
+        table = np.zeros((reqs, cols), np.int32)
+        table[0, :3] = [1, 2, 3]
+        table[31, :4] = [4, 5, 6, 7]
+        pool = np.zeros((8, size, 1, 4, 256), float8_e4m3fn)
+        keys = rng.normal(size=(8, size // 4, 256)).astype(bfloat16)
+        chars = keys.view(np.uint8).reshape(8, -1, 2, 256, 2)
+        chars = chars.transpose(0, 1, 2, 4, 3)
+        pool[:, : size // 8, 0] = chars.reshape(8, -1, 4, 256).view(float8_e4m3fn)
+        q = rng.normal(size=(24, 4, 128)).astype(bfloat16)
+        with (
+            jax.default_device(jax.devices("cpu")[0]),
+            pltpu.force_tpu_interpret_mode(),
+        ):
+            fn = jax.jit(partial(packed_scores, capacity=128, slot=0))
+            got = np.asarray(fn(q, pool, table, starts, context)).view(np.float32)
+        for r in (0, 31):
+            lo, hi = int(starts[r]), int(starts[r + 1])
+            k = keys[table[r, :4]].reshape(-1, 256)[:, :128].astype("f")
+            dots = q[lo:hi].astype("f") @ k.T
+            ref = np.maximum(dots, 0).sum(axis=1) / np.sqrt(128)
+            for i, row in enumerate(range(lo, hi)):
+                cnt = min((int(context[r]) + i + 1) // 4, 128)
+                np.testing.assert_allclose(got[row, :cnt], ref[i, :cnt], atol=1e-5)
+
+
+def test_tp8_qsa_step_c32_spec_table_2051_jaxpr():
+    """Verify c32 (32x2051) serving step pads packed_scores SMEM and uses IDs."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
+
+    tokens, reqs, cols, size = 2048, 32, 2051, 128
+
+    def st(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    fp8 = jnp.float8_e4m3fn
+    bf16 = jnp.bfloat16
+    f32 = jnp.float32
+    i32 = jnp.int32
+    # Keep pool < 16 GiB to prove multi-request long_prefill still forces IDs.
+    pool = st((1024, size, 1, 4, 256), fp8)
+    args = (
+        st((tokens, 2560), bf16),
+        st((2560, 1536), fp8),
+        st((2560, 256), fp8),
+        st((2560, 256), fp8),
+        st((2560, 640), fp8),
+        st((768, 2560), fp8),
+        st((256,), bf16),
+        st((256,), bf16),
+        st((128,), bf16),
+        st((128,), bf16),
+        st((tokens,), i32),
+        st((262144, 128), bf16),
+        pool,
+        st((reqs + 1,), i32),
+        st((reqs,), i32),
+        st((reqs,), i32),
+        st((reqs * cols,), i32),
+        st((reqs * cols,), i32),
+        st((1536,), f32),
+        st((256,), f32),
+        st((256,), f32),
+        st((640,), f32),
+        st((2560,), f32),
+    )
+    with _tp8_mesh():
+        jaxpr = jax.make_jaxpr(partial(serving.tp8_qsa_step, max_query_len=4))(*args)
+
+    found_packed = []
+    found_topk = []
+
+    def walk(closed_jaxpr):
+        jp = closed_jaxpr.jaxpr if hasattr(closed_jaxpr, "jaxpr") else closed_jaxpr
+        for eqn in jp.eqns:
+            name = eqn.params.get("name", "")
+            if eqn.primitive.name == "pallas_call" and name == "qsa_tp8_packed_scores":
+                found_packed.append(eqn)
+            if "sc_stream_radix_topk" in name or "sc_resident_topk" in name:
+                found_topk.append(name)
+            for val in eqn.params.values():
+                if hasattr(val, "eqns") or hasattr(val, "jaxpr"):
+                    walk(val)
+                elif isinstance(val, (list, tuple)):
+                    for item in val:
+                        if hasattr(item, "eqns") or hasattr(item, "jaxpr"):
+                            walk(item)
+
+    walk(jaxpr)
+    assert len(found_packed) == 1
+    assert found_packed[0].invars[5].aval.shape == (32, 3072)
+    assert found_packed[0].params["grid_spec"].scratch_shapes[0].shape == (3072,)
+    assert "sc_stream_radix_topk_ids" in found_topk
+    assert "sc_stream_radix_topk_gather" not in found_topk

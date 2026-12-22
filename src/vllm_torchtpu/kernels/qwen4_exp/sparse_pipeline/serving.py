@@ -126,7 +126,7 @@ def tp8_qsa_step(
                     trig,
                     cache,
                     scores,
-                    lengths[rows] // 4,
+                    jnp.minimum(lengths[rows] // 4, scores.shape[1]),
                     lengths[rows],
                     offsets,
                     past,

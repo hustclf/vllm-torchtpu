@@ -705,6 +705,14 @@ def project_and_write(
     return pool, iq, req, jnp.where(valid, logical + 1, 0)
 
 
+def _smem_row_width(n: int) -> int:
+    # TPU rank-1 SMEM transfers require powers of two below 1024
+    # elements and 1024-element multiples for larger metadata rows.
+    if n < 1024:
+        return max(128, 1 << (n - 1).bit_length())
+    return pl.cdiv(n, 1024) * 1024
+
+
 def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
     """Score packed Q rows against their own request's compressed BF16 pages.
 
@@ -720,6 +728,9 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
     t = len(iq)
     blocks = pl.cdiv(t, rows)
     padded = pl.cdiv(capacity, tile) * tile
+    row_width = _smem_row_width(table.shape[1])
+    if table.shape[1] < row_width:
+        table = jnp.pad(table, ((0, 0), (0, row_width - table.shape[1])))
     offsets = jnp.arange(blocks + 1, dtype=jnp.int32) * rows
     first = jnp.searchsorted(starts[1:], offsets, side="right")
     q = jnp.pad(iq, ((0, blocks * rows - t), (0, 0), (0, 0)))
@@ -739,7 +750,7 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
         left = owners[b]
         right = jnp.minimum(owners[b + 1] + 1, len(context))
         q_flat = query[...]
-        count = pl.cdiv(limits[b] // 4, tile)
+        count = jnp.minimum(pl.cdiv(limits[b] // 4, tile), padded // tile)
 
         @pl.loop(0, count)
         def score(i):
@@ -802,7 +813,7 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
             ],
             out_specs=hbm,
             scratch_shapes=[
-                pltpu.SMEM((table.shape[1],), jnp.int32),
+                pltpu.SMEM((row_width,), jnp.int32),
                 pltpu.VMEM((tile // 2, 4, 256), pool.dtype),
                 pltpu.VMEM((rows, tile), jnp.float32),
                 pltpu.SemaphoreType.DMA,
