@@ -560,7 +560,8 @@ def test_tp8_bind_pool_real_jax_op_and_symbolic_trace(monkeypatch, fp8):
     `make_fx(..., tracing_mode='symbolic')` with zero token-count guards."""
     from types import SimpleNamespace
 
-    from torch.fx.experimental.proxy_tensor import make_fx
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
     from vllm.forward_context import override_forward_context
 
     from vllm_torchtpu import envs
@@ -609,18 +610,22 @@ def test_tp8_bind_pool_real_jax_op_and_symbolic_trace(monkeypatch, fp8):
                 hidden, positions, qsa_md, reduce=False, write_sink=False
             )
 
-        with override_forward_context(SimpleNamespace(attn_metadata=attn_md)):
-            gm = make_fx(step, tracing_mode="symbolic")(
-                torch.zeros((16, 2560), dtype=torch.bfloat16),
-                torch.zeros((16,), dtype=torch.int32),
-            )
-        checked = False
-        for node in gm.graph.nodes:
-            val = node.meta.get("val")
-            if isinstance(val, tuple) and len(val) == 2 and hasattr(val[0], "shape"):
-                checked = True
-                assert val[0].dtype == torch.bfloat16 and val[0].shape[1] == 2560
-                assert val[1].dtype == torch.int32 and val[1].shape[1] == 2051
-                guards = [str(g.expr) for g in val[0].fake_mode.shape_env.guards]
+        with (
+            torch.no_grad(),
+            override_forward_context(SimpleNamespace(attn_metadata=attn_md)),
+        ):
+            ex_h = torch.zeros((16, 2560), dtype=torch.bfloat16)
+            ex_p = torch.zeros((16,), dtype=torch.int32)
+            shape_env = ShapeEnv()
+            with FakeTensorMode(
+                allow_non_fake_inputs=True, shape_env=shape_env
+            ) as fake_mode:
+                layer.cache_owners = (fake_mode.from_tensor(pool),)
+                fh = fake_mode.from_tensor(ex_h, static_shapes=False)
+                fp = fake_mode.from_tensor(ex_p, static_shapes=False)
+                out, sel = step(fh, fp)
+                assert out.dtype == torch.bfloat16 and out.shape[1] == 2560
+                assert sel.dtype == torch.int32 and sel.shape[1] == 2051
+                assert out.shape[0] == fh.shape[0] and sel.shape[0] == fh.shape[0]
+                guards = [str(g.expr) for g in shape_env.guards]
                 assert not guards, f"unexpected symbolic token-count guards: {guards}"
-        assert checked, "tp8_qsa outputs were not traced"
