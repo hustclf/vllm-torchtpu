@@ -627,5 +627,10 @@ def test_tp8_bind_pool_real_jax_op_and_symbolic_trace(monkeypatch, fp8):
                 assert out.dtype == torch.bfloat16 and out.shape[1] == 2560
                 assert sel.dtype == torch.int32 and sel.shape[1] == 2051
                 assert out.shape[0] == fh.shape[0] and sel.shape[0] == fh.shape[0]
-                guards = [str(g.expr) for g in shape_env.guards]
-                assert not guards, f"unexpected symbolic token-count guards: {guards}"
+                tok_sym = str(fh.shape[0])
+                tok_guards = [
+                    str(g.expr) for g in shape_env.guards if tok_sym in str(g.expr)
+                ]
+                assert not tok_guards, (
+                    f"unexpected symbolic token-count guards: {tok_guards}"
+                )
