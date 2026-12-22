@@ -49,58 +49,200 @@ def qsa(
         live = jnp.arange(512)[None, :] < full
         # Keep each query's 512 IDs contiguous. A tiled [tokens, 512] row
         # would require strided transfers to scalar memory.
-        gathered = _physical(jnp.where(live, gathered, 0), table, groups).reshape(-1)
+        gathered = _physical(
+            jnp.where(live, jnp.maximum(gathered, 0), 0), table, groups
+        ).reshape(-1)
     scale = k_scale * math.log2(math.e) / 16
 
-    def kernel(lens, last, q, g, kv, carrier, out, buf, tail_buf, sem):
-        row = pl.program_id(0)
-        n = lens[row]
-        count = jnp.minimum(n // 4, 512)
-        source = carrier
-        if direct:
-            buf[...] = jnp.zeros(buf.shape, pool.dtype)
+    if direct and tokens >= 16 and tokens % 16 == 0:
+        chunk = 64 if tokens % 64 == 0 else 16
+        depth = 4
 
-            def gather(wait):
+        def ring_kernel(
+            lens,
+            last,
+            q,
+            g,
+            kv,
+            carrier,
+            out,
+            ring,
+            tail_ring,
+            sem,
+            tail_sem,
+        ):
+            base = pl.program_id(0) * chunk
+
+            def transfer_row(i, *, wait: bool):
+                slot = i % depth
+                row = base + i
+                n = jnp.maximum(lens[row], 0)
+                count = jnp.minimum(n // 4, 512)
+                if not wait:
+
+                    @pl.when((n > 0) & (count < 512))
+                    def clear_buf():
+                        ring[slot] = jnp.zeros((2, 512, 4, 256), pool.dtype)
+
+                    @pl.when((n > 0) & (n % 4 == 0))
+                    def clear_tail():
+                        tail_ring[slot] = jnp.zeros((2, 4, 256), pool.dtype)
+
                 @pl.loop(0, count)
-                def copy(i):
+                def copy_groups(j):
+                    grp = kv[i * 512 + j]
                     for side in range(2):
                         dma = pltpu.make_async_copy(
-                            source.at[kv[i] + (component + side) * groups],
-                            buf.at[side, i],
-                            sem,
+                            carrier.at[grp + (component + side) * groups],
+                            ring.at[slot, side, j],
+                            sem.at[slot],
                         )
                         if wait:
                             dma.wait()
                         else:
                             dma.start()
 
-            gather(False)
-            gather(True)
-            key, value = (
-                buf[side].reshape(2048, 256).astype(jnp.bfloat16) for side in range(2)
-            )
-        else:
-            key, value = (
-                kv[0, side].reshape(2048, 256).astype(jnp.bfloat16) for side in range(2)
-            )
-        valid = jnp.arange(2048) < count * 4
-        tail_buf[...] = jnp.zeros(tail_buf.shape, pool.dtype)
+                @pl.when(n % 4 != 0)
+                def copy_tail():
+                    t_grp = last[row]
+                    for side in range(2):
+                        tdma = pltpu.make_async_copy(
+                            carrier.at[t_grp + (component + side) * groups],
+                            tail_ring.at[slot, side],
+                            tail_sem.at[slot],
+                        )
+                        if wait:
+                            tdma.wait()
+                        else:
+                            tdma.start()
 
-        @pl.when(n % 4 != 0)
-        def fetch_tail():
-            copies = [
-                pltpu.async_copy(
-                    source.at[last[row] + (component + side) * groups],
-                    tail_buf.at[side],
-                    sem,
+            @pl.loop(0, depth)
+            def prime(i):
+                transfer_row(i, wait=False)
+
+            @pl.loop(0, chunk)
+            def step(i):
+                slot = i % depth
+                row = base + i
+                n = jnp.maximum(lens[row], 0)
+                transfer_row(i, wait=True)
+
+                @pl.when(n == 0)
+                def zero_row():
+                    out[i] = jnp.zeros((3, 256), query.dtype)
+
+                @pl.when(n > 0)
+                def attend_row():
+                    count = jnp.minimum(n // 4, 512)
+                    key, value = (
+                        ring[slot, side].reshape(2048, 256).astype(jnp.bfloat16)
+                        for side in range(2)
+                    )
+                    valid = jnp.arange(2048) < count * 4
+                    tail_kv = tuple(
+                        tail_ring[slot, side].astype(jnp.bfloat16)
+                        for side in range(2)
+                    )
+                    out[i] = _attend(
+                        q[i], g[i], key, value, valid, tail_kv, n % 4, scale, v_scale
+                    )
+
+                @pl.when(i + depth < chunk)
+                def refill():
+                    transfer_row(i + depth, wait=False)
+
+        chunk_heads = pl.BlockSpec((chunk, 3, 256), lambda b, *_: (b, 0, 0))
+        return pl.pallas_call(
+            ring_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(tokens // chunk,),
+                in_specs=[
+                    chunk_heads,
+                    chunk_heads,
+                    pl.BlockSpec(
+                        (chunk * 512,), lambda b, *_: (b,), memory_space=pltpu.SMEM
+                    ),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                ],
+                out_specs=chunk_heads,
+                scratch_shapes=[
+                    pltpu.VMEM((depth, 2, 512, 4, 256), pool.dtype),
+                    pltpu.VMEM((depth, 2, 4, 256), pool.dtype),
+                    pltpu.SemaphoreType.DMA((depth,)),
+                    pltpu.SemaphoreType.DMA((depth,)),
+                ],
+            ),
+            out_shape=jax.ShapeDtypeStruct(query.shape, query.dtype),
+            name="qsa_tp8_paged",
+        )(lengths, tails, query, gate, gathered, pool.reshape(-1, 4, 256))
+
+    def kernel(lens, last, q, g, kv, carrier, out, buf, tail_buf, sem):
+        row = pl.program_id(0)
+        n = jnp.maximum(lens[row], 0)
+
+        @pl.when(n == 0)
+        def zero_out():
+            out[0] = jnp.zeros((3, 256), query.dtype)
+
+        @pl.when(n > 0)
+        def compute_out():
+            count = jnp.minimum(n // 4, 512)
+            source = carrier
+            if direct:
+
+                @pl.when(count < 512)
+                def clear_buf():
+                    buf[...] = jnp.zeros(buf.shape, pool.dtype)
+
+                def gather(wait):
+                    @pl.loop(0, count)
+                    def copy(i):
+                        for side in range(2):
+                            dma = pltpu.make_async_copy(
+                                source.at[kv[i] + (component + side) * groups],
+                                buf.at[side, i],
+                                sem,
+                            )
+                            if wait:
+                                dma.wait()
+                            else:
+                                dma.start()
+
+                gather(False)
+                gather(True)
+                key, value = (
+                    buf[side].reshape(2048, 256).astype(jnp.bfloat16)
+                    for side in range(2)
                 )
-                for side in range(2)
-            ]
-            for dma in copies:
-                dma.wait()
+            else:
+                key, value = (
+                    kv[0, side].reshape(2048, 256).astype(jnp.bfloat16)
+                    for side in range(2)
+                )
+            valid = jnp.arange(2048) < count * 4
 
-        tail = tuple(tail_buf[i].astype(jnp.bfloat16) for i in range(2))
-        out[0] = _attend(q[0], g[0], key, value, valid, tail, n % 4, scale, v_scale)
+            @pl.when(n % 4 == 0)
+            def clear_tail():
+                tail_buf[...] = jnp.zeros(tail_buf.shape, pool.dtype)
+
+            @pl.when(n % 4 != 0)
+            def fetch_tail():
+                copies = [
+                    pltpu.async_copy(
+                        source.at[last[row] + (component + side) * groups],
+                        tail_buf.at[side],
+                        sem,
+                    )
+                    for side in range(2)
+                ]
+                for dma in copies:
+                    dma.wait()
+
+            tail = tuple(tail_buf[i].astype(jnp.bfloat16) for i in range(2))
+            out[0] = _attend(
+                q[0], g[0], key, value, valid, tail, n % 4, scale, v_scale
+            )
 
     heads = pl.BlockSpec((1, 3, 256), lambda i, *_: (i, 0, 0))
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
