@@ -1273,7 +1273,7 @@ def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, size, cols, exp
     def walk(closed_jaxpr):
         jp = closed_jaxpr.jaxpr if hasattr(closed_jaxpr, "jaxpr") else closed_jaxpr
         for eqn in jp.eqns:
-            name = eqn.params.get("name", "")
+            name = eqn.params.get("name") or ""
             if eqn.primitive.name == "pallas_call":
                 if name == "qsa_tp8_packed_scores":
                     found_packed.append(eqn)
