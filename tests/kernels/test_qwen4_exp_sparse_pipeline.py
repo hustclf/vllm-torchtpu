@@ -30,6 +30,12 @@ def _tp8_mesh():
     return jax.sharding.use_abstract_mesh(mesh)
 
 
+@pytest.fixture
+def _require_tpu7x():
+    if jax.devices()[0].device_kind != "TPU7x":
+        pytest.skip("Requires TPU7x")
+
+
 def _specs(tokens, end):
     def bf(*shape):
         return jax.ShapeDtypeStruct(shape, jnp.bfloat16)
@@ -196,7 +202,7 @@ def test_paged_prefill_masks_uncommitted_tail(rows):
         np.testing.assert_array_equal(result[n], expected)
 
 
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 def test_qg_offset_across_dense_tiles():
     """Splitting a masked chunk at 4K must retain the right Q/G rows for each head."""
     rng = np.random.default_rng(142)
@@ -289,7 +295,7 @@ def test_query_gate_dispatch(tokens, sliced_prefill, indexed_prefill, fp8, index
     assert ("matmul_acc_lhs" in ops) == prefill
 
 
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("tokens", [512, 1024, 1536, 6144, 8192])
 def test_tp8_prefill_pipeline_matches_resident(tokens, fp8):
@@ -339,7 +345,7 @@ def test_reject_wrong_number_of_pages():
         qsa_layer(*args, end_position=8192)
 
 
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 @pytest.mark.parametrize(
     "indices_only,capacity,return_mask",
     [
@@ -462,7 +468,7 @@ def test_topk_runtime_prefill_schedules_both_producers(end):
         assert "qsa_tp8_qg" in calls
 
 
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 @pytest.mark.parametrize("past", [2048, 32672])
 def test_topk_full_prefill(past):
     """Three rows per TEC, including ties, bad estimates and all tail sizes."""
@@ -573,7 +579,7 @@ def test_fp8_projection_scales_the_accumulator(tokens, width):
         project(jnp.asarray(x), jnp.asarray(w), None)
 
 
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 @pytest.mark.parametrize("slot", [0, 1])
 def test_native_paged_and_packed_paths_match(slot):
     """Rollback, partial groups, unallocated rows and a poisoned sibling."""
@@ -667,7 +673,7 @@ def test_kv_prefill_pipeline_dispatch(tokens, fp8, uses_mxu):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 @pytest.mark.parametrize(
     "history,page,slot",
     [(0, 3328, -1), (0, 3328, 1), (1024, 3200, 1), (24576, 3328, 0)],
@@ -821,7 +827,7 @@ def test_tp8_serving_prefill_route(monkeypatch, tokens, starts, context, route):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.skipif(jax.devices()[0].device_kind != "TPU7x", reason="Requires TPU7x")
+@pytest.mark.usefixtures("_require_tpu7x")
 def test_tp8_packed_prefill_cache_preserves_sibling():
     """Cover short and long requests, idle rows, prefix hits and padding."""
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import kv_prefill
