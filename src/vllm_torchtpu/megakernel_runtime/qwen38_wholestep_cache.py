@@ -402,8 +402,9 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     pairs in the same rows) are merged in layer order before the scatter, which is
     what the stock sequence leaves; distinct groups touch distinct pages.
     """
-    if _verify_ok(pool, layers, compress_ratio, dcp, compressed_dcp, ring_tags,
-                  uniform_rows, token_packed_main=token_packed_main):
+    if not token_packed_main and _verify_ok(
+        pool, layers, compress_ratio, dcp, compressed_dcp, ring_tags, uniform_rows
+    ):
         return _verify_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
             compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
@@ -535,7 +536,6 @@ def _verify_ok(
     compressed_dcp,
     ring_tags,
     uniform_rows,
-    *,
     token_packed_main: bool = False,
 ) -> bool:
     """`_verify_writes` applies: a uniform verify step of one compression group per

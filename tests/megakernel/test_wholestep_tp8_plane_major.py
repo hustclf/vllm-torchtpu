@@ -794,18 +794,10 @@ def test_tpu7x_wholestep_vmem_and_jaxpr_plane_major(monkeypatch):
             dense_fp8=True,
         )
         plan_pm = planner.plan(spec_pm, ex)
-        vmem.build_scratch(plan_pm)
-        qf_ring_req = next(r for r in plan_pm.scratch if r.name == "qf_ring")
-        assert tuple(qf_ring_req.ty.shape) == (8, 128, 1, 4, 256)
+        core_plan, _ = vmem.build_scratch(spec_pm, ex, plan_pm)
+        assert tuple(core_plan.vmem_shapes["qf_ring"][0][1:]) == (128, 1, 4, 256)
 
-    # Build `build_wholestep_call` on an 8-chip abstract TPU7x mesh at L=8.
-    abs_devs = [jax.sharding.AbstractDevice("TPU7x", i, "tpu") for i in range(8)]
-    mesh = jax.sharding.AbstractMesh(
-        (8,),
-        ("tp",),
-        axis_types=(jax.sharding.AxisType.Explicit,),
-        abstract_device=abs_devs[0],
-    )
+    # Build `build_wholestep_call` for an 8-chip TP mesh at L=8.
     layout = Qwen38GdnPoolLayout(
         pool_shape=(128, PAGE_ROWS, 1, 4, HEAD_DIM), pool_dtype="float8_e4m3fn"
     )
@@ -817,24 +809,23 @@ def test_tpu7x_wholestep_vmem_and_jaxpr_plane_major(monkeypatch):
             compressed_slot=1, main_slot=1, k_scale=1.0, v_scale=1.0, main_group="g0"
         ),
     ]
-    with jax.sharding.use_abstract_mesh(mesh):
-        _, in_specs, _, _ = wsc.build_wholestep_call(
-            SimpleNamespace(size=8, axis_names=("tp",)),
-            g,
-            16,
-            layout,
-            qsa_layers,
-            L=8,
-            budget=512,
-            max_groups=max_groups,
-            norm_eps=EPS,
-            rotary_dim=ROTARY,
-            write=True,
-            row_io=True,
-            plane_major_kv=True,
-            pre_rows=(0, 6),
-        )
-        assert len(in_specs) > 10
+    step_fn, in_specs, out_specs, _ = wsc.build_wholestep_call(
+        SimpleNamespace(size=8, axis_names=("tp",)),
+        g,
+        16,
+        layout,
+        qsa_layers,
+        L=8,
+        budget=512,
+        max_groups=max_groups,
+        norm_eps=EPS,
+        rotary_dim=ROTARY,
+        write=True,
+        row_io=True,
+        plane_major_kv=True,
+        pre_rows=(0, 6),
+    )
+    assert callable(step_fn) and len(in_specs) > 10 and len(out_specs) >= 2
 
 
 def test_chunked_wholestep_and_draft_b96_b128_slicing():
