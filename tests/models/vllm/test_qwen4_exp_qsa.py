@@ -549,3 +549,78 @@ def test_tp8_env_safeguards_rp_graph_microbatch_and_megakernel_config(monkeypatc
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 2)
     with pytest.raises(ValueError, match="no DCP"):
         qcfg.validate_config(cfg)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_tp8_bind_pool_real_jax_op_and_symbolic_trace(monkeypatch, fp8):
+    """Register the real `pallas.jax_op` (`build_tp8_qsa_op`) via `bind_pool` with
+    zero mocking (verifying `torch_tpu._internal.pallas._verify_signature`,
+    `_infer_static_argnums`, and `torch.library` schema inference on both omitted
+    and populated FP8 weight scales), then trace `forward_with_indices` under
+    `make_fx(..., tracing_mode='symbolic')` with zero token-count guards."""
+    from types import SimpleNamespace
+
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from vllm.forward_context import override_forward_context
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8_FP8", fp8)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 0)
+    with torch.device("cpu"):
+        layer = Qwen4ExpQSA(
+            config=attention_config(),
+            tp_size=8,
+            tp_rank=0,
+            max_model_len=3328,
+            cache_dtype="fp8",
+            pooled=True,
+            prefix="model.layers.3.self_attn",
+            max_query_len=4,
+        )
+        pool = torch.zeros((16, 3328, 1, 4, 256), dtype=torch.float8_e4m3fn)
+        layer.bind_pool(
+            pool,
+            compressed_owner=("g.comp", 1),
+            main_owner=("g.main", 1),
+        )
+        starts = torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32)
+        ctx = torch.tensor([12, 0, 0, 0], dtype=torch.int32)
+        ring_bt = torch.tensor([[1], [2], [0], [0]], dtype=torch.int32)
+        main_bt = torch.tensor([[3], [4], [0], [0]], dtype=torch.int32)
+        comp_bt = torch.tensor([[5], [6], [0], [0]], dtype=torch.int32)
+        attn_md = {
+            "model.layers.3.self_attn.raw_ring": SimpleNamespace(block_tables=ring_bt),
+            "g.main": SimpleNamespace(block_tables=main_bt),
+            "g.comp": SimpleNamespace(block_tables=comp_bt),
+        }
+        qsa_md = QSAMetadata(
+            query_start_loc=starts,
+            context_lens=ctx,
+            state_slots=ring_bt,
+            main_block_table=main_bt,
+            compressed_block_table=comp_bt,
+        )
+
+        def step(hidden, positions):
+            return layer.forward_with_indices(
+                hidden, positions, qsa_md, reduce=False, write_sink=False
+            )
+
+        with override_forward_context(SimpleNamespace(attn_metadata=attn_md)):
+            gm = make_fx(step, tracing_mode="symbolic")(
+                torch.zeros((16, 2560), dtype=torch.bfloat16),
+                torch.zeros((16,), dtype=torch.int32),
+            )
+        checked = False
+        for node in gm.graph.nodes:
+            val = node.meta.get("val")
+            if isinstance(val, tuple) and len(val) == 2 and hasattr(val[0], "shape"):
+                checked = True
+                assert val[0].dtype == torch.bfloat16 and val[0].shape[1] == 2560
+                assert val[1].dtype == torch.int32 and val[1].shape[1] == 2051
+                guards = [str(g.expr) for g in val[0].fake_mode.shape_env.guards]
+                assert not guards, f"unexpected symbolic token-count guards: {guards}"
+        assert checked, "tp8_qsa outputs were not traced"
