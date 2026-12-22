@@ -634,3 +634,112 @@ def test_tp8_bind_pool_real_jax_op_and_symbolic_trace(monkeypatch, fp8):
                 assert not tok_guards, (
                     f"unexpected symbolic token-count guards: {tok_guards}"
                 )
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_tp8_token_shard_bind_pool_and_symbolic_trace(monkeypatch, fp8):
+    """Register `build_tp8_qsa_token_shard_op` via `bind_pool` and symbolically
+    trace `forward_with_indices(..., token_shard=True)` across SP buckets."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from vllm.forward_context import override_forward_context
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
+
+    class _FakeTPGroup:
+        world_size = 8
+        rank_in_group = 3
+
+        def all_gather(self, x, dim=0):
+            return x.repeat(8, *([1] * (x.ndim - 1)))
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8_FP8", fp8)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 0)
+    monkeypatch.setattr(envs, "QWEN4_EXP_PREFILL_SP", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD", True)
+    monkeypatch.setattr(
+        qsa_op, "_all_gather_ranks", lambda x, g: g.all_gather(x.unsqueeze(0), dim=0)
+    )
+
+    import vllm.distributed as vdist
+
+    monkeypatch.setattr(vdist, "get_tp_group", lambda: _FakeTPGroup())
+    with torch.device("cpu"):
+        layer = Qwen4ExpQSA(
+            config=attention_config(),
+            tp_size=8,
+            tp_rank=3,
+            max_model_len=262144,
+            cache_dtype="fp8",
+            pooled=True,
+            prefix="model.layers.3.self_attn",
+            max_query_len=4,
+            max_num_seqs=32,
+        )
+        assert layer.token_shard is True
+        assert layer.replicated_token_shard is False
+        pool = torch.zeros((16, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+        layer.bind_pool(
+            pool,
+            compressed_owner=("g.comp", 1),
+            main_owner=("g.main", 1),
+        )
+        assert layer._tp8_token_shard_op is not None
+        reqs = 32
+        starts = torch.zeros(reqs + 1, dtype=torch.int32)
+        starts[1:] = 1024
+        ctx = torch.zeros(reqs, dtype=torch.int32)
+        ring_bt = torch.zeros((reqs, 1), dtype=torch.int32)
+        main_bt = torch.zeros((reqs, 515), dtype=torch.int32)
+        comp_bt = torch.zeros((reqs, 515), dtype=torch.int32)
+        attn_md = {
+            "model.layers.3.self_attn.raw_ring": SimpleNamespace(block_tables=ring_bt),
+            "g.main": SimpleNamespace(block_tables=main_bt),
+            "g.comp": SimpleNamespace(block_tables=comp_bt),
+        }
+        qsa_md = QSAMetadata(
+            query_start_loc=starts,
+            context_lens=ctx,
+            state_slots=ring_bt,
+            main_block_table=main_bt,
+            compressed_block_table=comp_bt,
+        )
+
+        def step(hidden, positions):
+            return qsa_mod.Qwen4ExpQSA.forward_with_indices(
+                layer,
+                hidden,
+                positions,
+                qsa_md,
+                reduce=False,
+                token_shard=True,
+                write_sink=False,
+            )
+
+        with (
+            torch.no_grad(),
+            override_forward_context(SimpleNamespace(attn_metadata=attn_md)),
+        ):
+            for n_tok in (1024, 3072, 8192):
+                ex_h = torch.zeros((n_tok, 2560), dtype=torch.bfloat16)
+                ex_p = torch.zeros((n_tok,), dtype=torch.int32)
+                shape_env = ShapeEnv()
+                with FakeTensorMode(
+                    allow_non_fake_inputs=True, shape_env=shape_env
+                ) as fake_mode:
+                    layer.cache_owners = (fake_mode.from_tensor(pool),)
+                    layer.token_shard_index = fake_mode.from_tensor(
+                        torch.tensor([3], dtype=torch.int32)
+                    )
+                    fh = fake_mode.from_tensor(ex_h, static_shapes=False)
+                    fp = fake_mode.from_tensor(ex_p, static_shapes=False)
+                    out, sel = step(fh, fp)
+                    assert out.dtype == torch.bfloat16
+                    assert out.shape == (fh.shape[0], 2560)
+                    assert sel.dtype == torch.int32 and sel.shape == (fh.shape[0], 2051)

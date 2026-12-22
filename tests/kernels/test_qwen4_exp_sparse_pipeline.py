@@ -1069,12 +1069,12 @@ def test_packed_scores_smem_row_alignment_and_last_slot(cols, expected_width):
     call = calls[0]
     ids_shape = call.invars[5].aval.shape
     smem_shape = call.params["jaxpr"].invars[8].aval.shape
-    assert ids_shape == (reqs, expected_width)
+    assert ids_shape == (reqs * expected_width,)
     assert smem_shape == (expected_width,)
-    # Even on the last slot r = reqs - 1, DMA end never exceeds ids.size.
-    assert (reqs - 1) * ids_shape[1] + smem_shape[0] == reqs * ids_shape[1]
+    # 1D untiled HBM -> 1D SMEM: even on r = reqs - 1, DMA end == ids.size.
+    assert (reqs - 1) * expected_width + smem_shape[0] == ids_shape[0]
 
-    if cols in (84, 2051):
+    if cols in (84, 515, 2051):
         rng = np.random.default_rng(cols)
         # Put active tokens in slot 0 and the last slot r = 31, plus speculative
         # tail tokens pushing context + query_len past capacity * 4.
@@ -1109,10 +1109,10 @@ def test_packed_scores_smem_row_alignment_and_last_slot(cols, expected_width):
                 np.testing.assert_allclose(got[row, :cnt], ref[i, :cnt], atol=1e-5)
 
 
-@pytest.mark.parametrize("tokens", [11, 16, 64])
+@pytest.mark.parametrize("tokens", [4, 8, 11, 16, 24, 64])
 @pytest.mark.parametrize("slot", [-1, 1])
 def test_attention_qsa_pipelined_ring_parity_and_nan_safety(tokens, slot):
-    """Pipelined ring (16/64) must match 1-row reference and ignore NaN padding."""
+    """Pipelined ring must match float32 reference and ignore -1/NaN padding."""
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import attention, cache
 
     rng = np.random.default_rng(1000 + tokens * 7 + (slot + 2))
@@ -1138,8 +1138,10 @@ def test_attention_qsa_pipelined_ring_parity_and_nan_safety(tokens, slot):
             0.25,
             requests=1,
         )
-        q = jnp.asarray(rng.normal(size=(tokens, 3, 256)).astype(bfloat16))
-        g = jnp.asarray(rng.normal(size=(tokens, 3, 256)).astype(bfloat16))
+        q_np = rng.normal(size=(tokens, 3, 256)).astype(bfloat16)
+        g_np = rng.normal(size=(tokens, 3, 256)).astype(bfloat16)
+        q = jnp.asarray(q_np)
+        g = jnp.asarray(g_np)
         raw_lens = [
             0,
             1,
@@ -1158,12 +1160,13 @@ def test_attention_qsa_pipelined_ring_parity_and_nan_safety(tokens, slot):
             0,
             17,
         ]
-        lens = jnp.asarray(
-            [raw_lens[i % len(raw_lens)] for i in range(tokens)], jnp.int32
+        lens_np = np.array(
+            [raw_lens[i % len(raw_lens)] for i in range(tokens)], np.int32
         )
+        lens = jnp.asarray(lens_np)
         ids_np = np.full((tokens, 512), -1, np.int32)
         for i in range(tokens):
-            n_full = int(lens[i]) // 4
+            n_full = int(lens_np[i]) // 4
             if n_full > 0:
                 chosen = np.arange(min(n_full, 512), dtype=np.int32)
                 if n_full > 512:
@@ -1172,44 +1175,454 @@ def test_attention_qsa_pipelined_ring_parity_and_nan_safety(tokens, slot):
                     )
                 ids_np[i, : len(chosen)] = chosen
         ids = jnp.asarray(ids_np)
-        table = jnp.broadcast_to(
-            jnp.arange(1, num_pages, dtype=jnp.int32)[None, :], (tokens, num_pages - 1)
-        )
+        # Put -1 in unused table columns and inactive rows (lens == 0).
+        tab_np = np.full((tokens, num_pages + 3), -1, np.int32)
+        for i in range(tokens):
+            if lens_np[i] > 0:
+                n_pg = (int(lens_np[i]) + size - 1) // size
+                tab_np[i, :n_pg] = np.arange(1, 1 + n_pg, dtype=np.int32)
         got = np.asarray(
             attention.qsa(
-                q, g, ids, lens, table, pool, main_slot=slot, k_scale=0.5, v_scale=0.25
-            )
-        )
-        # Compare against 1-row invocations (which force the non-ring kernel).
-        refs = []
-        for i in range(tokens):
-            one = attention.qsa(
-                q[i : i + 1],
-                g[i : i + 1],
-                ids[i : i + 1],
-                lens[i : i + 1],
-                table[i : i + 1],
+                q,
+                g,
+                ids,
+                lens,
+                jnp.asarray(tab_np),
                 pool,
                 main_slot=slot,
                 k_scale=0.5,
                 v_scale=0.25,
             )
-            refs.append(np.asarray(one)[0])
-        ref = np.stack(refs, axis=0)
-    assert not np.isnan(got.astype(np.float32)).any()
-    np.testing.assert_array_equal(got, ref)
+        )
+    # Pure float32 NumPy reference over quantized FP8 K/V values.
+    kq = (k_all[:, 0].astype(np.float32) / 0.5).astype(float8_e4m3fn).astype(np.float32)
+    vq = (
+        (v_all[:, 0].astype(np.float32) / 0.25).astype(float8_e4m3fn).astype(np.float32)
+    )
+    ref = np.zeros((tokens, 3, 256), dtype=bfloat16)
     for i in range(tokens):
-        if int(lens[i]) == 0:
+        n = int(lens_np[i])
+        if n == 0:
+            continue
+        cnt = min(n // 4, 512)
+        grps = ids_np[i, :cnt]
+        keys_idx = np.concatenate(
+            [
+                (4 * grps[:, None] + np.arange(4)).ravel()
+                if cnt
+                else np.empty(0, np.int32),
+                np.arange(n - (n % 4), n, dtype=np.int32),
+            ]
+        )
+        logits = q_np[i].astype(np.float32) @ kq[keys_idx].T * (0.5 / 16.0)
+        prob = np.exp(logits - logits.max(axis=1, keepdims=True))
+        prob_bf16 = prob.astype(bfloat16).astype(np.float32)
+        acc = prob_bf16 @ vq[keys_idx]
+        heads = (acc * (0.25 / prob.sum(axis=1, keepdims=True))).astype(bfloat16)
+        gate = (1.0 / (1.0 + np.exp(-g_np[i].astype(np.float32)))).astype(bfloat16)
+        ref[i] = heads * gate
+    assert not np.isnan(got.astype(np.float32)).any()
+    np.testing.assert_allclose(
+        got.astype(np.float32), ref.astype(np.float32), atol=0.02, rtol=0.02
+    )
+    for i in range(tokens):
+        if int(lens_np[i]) == 0:
             np.testing.assert_array_equal(got[i], 0)
 
 
+@pytest.mark.parametrize("fp8_wo", [False, True])
+@pytest.mark.parametrize("aligned_tokens", [256, 384])
+def test_qsa_prefill_fp8_output_scale_and_c32_paged_r31(fp8_wo, aligned_tokens):
+    """Test qsa_prefill at c32 (32 slots, r=31 active, 515-col table, >8192 paged)."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import qsa_prefill
+
+    rng = np.random.default_rng(7700 + int(fp8_wo) * 13 + aligned_tokens)
+    reqs = 32
+    page = 512
+    cols = 515
+    # Test slot 0 crossing 2048, slot 15 crossing 8192, and last slot r=31 > 8192!
+    starts = np.zeros(reqs + 1, np.int32)
+    context = np.zeros(reqs, np.int32)
+    context[0] = 2045
+    starts[1:16] = 6
+    context[15] = 8189
+    starts[16:32] = 13
+    context[31] = 8700
+    starts[32] = 25
+    total_pages = 48
+    pool_np = np.full((total_pages, page, 1, 4, 256), np.nan, dtype=float8_e4m3fn)
+    table_np = np.full((reqs, cols), -1, np.int32)
+    free_pages = rng.permutation(total_pages).astype(np.int32)
+    q_np = rng.normal(0, 0.3, (aligned_tokens, 3, 256)).astype(bfloat16)
+    g_np = rng.normal(0, 0.3, (aligned_tokens, 3, 256)).astype(bfloat16)
+    if fp8_wo:
+        wo_raw = rng.normal(0, 0.05, (768, 2560)).astype(float8_e4m3fn)
+        out_scale_np = rng.uniform(0.2, 0.8, (2560,)).astype(np.float32)
+        wo_eff = wo_raw.astype(np.float32) * out_scale_np[None, :]
+    else:
+        wo_raw = rng.normal(0, 0.02, (768, 2560)).astype(bfloat16)
+        out_scale_np = None
+        wo_eff = wo_raw.astype(np.float32)
+    ids_np = np.full((aligned_tokens, 512), -1, np.int32)
+    z_np = np.zeros_like(q_np)
+    slot = 1
+    pair = 2
+    for r in (0, 15, 31):
+        sz = int(starts[r + 1] - starts[r])
+        end = int(context[r]) + sz
+        n_pg = (end + page - 1) // page
+        table_np[r, :n_pg], free_pages = free_pages[:n_pg], free_pages[n_pg:]
+        k = rng.normal(0, 0.5, (end, 256)).astype(float8_e4m3fn)
+        v = rng.normal(0, 0.5, (end, 256)).astype(float8_e4m3fn)
+        pos = np.arange(end)
+        row = pos % page // 4 + pair * (page // 4)
+        pool_np[table_np[r, pos // page], row, 0, pos % 4] = k
+        pool_np[table_np[r, pos // page], row + page // 4, 0, pos % 4] = v
+        for t in range(int(starts[r]), int(starts[r + 1])):
+            length = int(context[r]) + t - int(starts[r]) + 1
+            if length <= 2048:
+                keys = np.arange(length)
+            else:
+                cnt = 512 if (t % 2 == 0) else 19
+                grps = np.sort(
+                    rng.choice(length // 4, size=min(cnt, length // 4), replace=False)
+                ).astype(np.int32)
+                ids_np[t, : len(grps)] = grps
+                keys = np.concatenate(
+                    [
+                        (4 * grps[:, None] + np.arange(4)).ravel(),
+                        np.arange(length - length % 4, length),
+                    ]
+                )
+            logits = (
+                q_np[t].astype(np.float32) @ k[keys].astype(np.float32).T * (0.5 / 16.0)
+            )
+            prob = np.exp(logits - logits.max(axis=1, keepdims=True))
+            prob /= prob.sum(axis=1, keepdims=True)
+            heads = (prob @ v[keys].astype(np.float32) * 0.75).astype(bfloat16)
+            gate = (1.0 / (1.0 + np.exp(-g_np[t].astype(np.float32)))).astype(bfloat16)
+            z_np[t] = heads * gate
+    ref = (z_np.reshape(aligned_tokens, 768).astype(np.float32) @ wo_eff).astype(
+        bfloat16
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(),
+    ):
+        y, _ = qsa_prefill(
+            jnp.asarray(q_np),
+            jnp.asarray(g_np),
+            jnp.asarray(ids_np),
+            jnp.asarray(starts),
+            jnp.asarray(context),
+            jnp.asarray(table_np),
+            jnp.asarray(pool_np),
+            jnp.asarray(wo_raw),
+            output_scale=None if out_scale_np is None else jnp.asarray(out_scale_np),
+            main_slot=slot,
+            k_scale=0.5,
+            v_scale=0.75,
+        )
+    got = np.asarray(y)
+    assert not np.isnan(got.astype(np.float32)).any()
+    np.testing.assert_array_equal(got[25:], 0)
+    np.testing.assert_allclose(
+        got[:25].astype(np.float32), ref[:25].astype(np.float32), atol=0.02, rtol=0.03
+    )
+
+
+@pytest.mark.parametrize("fp8_wo", [False, True])
+def test_qsa_paged_prefill_direct_1d_smem_parity(fp8_wo):
+    """qsa_paged_prefill direct=True must use 1D SMEM and match attention.qsa."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import (
+        attention,
+        cache,
+        projection,
+        qsa_paged_prefill,
+    )
+
+    rng = np.random.default_rng(8800 + int(fp8_wo))
+    tokens = 128
+    size = 512
+    past = 2560
+    end = past + tokens
+    n_pages = (end + size - 1) // size
+    pool = jnp.full((n_pages + 2, size, 1, 4, 256), jnp.nan, jnp.float8_e4m3fn)
+    k_all, v_all = rng.integers(-2, 3, (2, end, 1, 256)).astype(bfloat16)
+    table = jnp.arange(1, 1 + n_pages, dtype=jnp.int32)[None, :]
+    page_ids = table[0, jnp.arange(end, dtype=jnp.int32) // size]
+    q = jnp.asarray(rng.normal(0, 0.3, (tokens, 3, 256)).astype(bfloat16))
+    g = jnp.asarray(rng.normal(0, 0.3, (tokens, 3, 256)).astype(bfloat16))
+    if fp8_wo:
+        wo = jnp.asarray(rng.normal(0, 0.05, (768, 2560)).astype(float8_e4m3fn))
+        oscale = jnp.asarray(rng.uniform(0.2, 0.8, (2560,)).astype(np.float32))
+    else:
+        wo = jnp.asarray(rng.normal(0, 0.02, (768, 2560)).astype(bfloat16))
+        oscale = None
+    lengths = past + jnp.arange(1, tokens + 1, dtype=jnp.int32)
+    ids_np = np.zeros((tokens, 512), np.int32)
+    for i in range(tokens):
+        ids_np[i] = np.sort(
+            rng.choice((past + i + 1) // 4, size=512, replace=False)
+        ).astype(np.int32)
+    ids = jnp.asarray(ids_np)
+    fn = partial(
+        qsa_paged_prefill.qsa,
+        start_position=jnp.int32(past),
+        o_proj_weight=wo,
+        output_scale=oscale,
+        main_slot=1,
+        k_scale=0.5,
+        v_scale=0.25,
+    )
+    jp = jax.make_jaxpr(fn)(q, g, ids, lengths, table, pool)
+    calls = [e for e in jp.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    assert len(calls) == 1
+    assert calls[0].params.get("name") == "qsa_paged_prefill_direct"
+    # Verify kv operand passed to qsa_paged_prefill_direct is 1D!
+    assert calls[0].invars[3].aval.shape == (tokens * 512,)
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(),
+    ):
+        pool = cache.write_tokens(
+            pool,
+            k_all,
+            v_all,
+            page_ids,
+            jnp.arange(end, dtype=jnp.int32),
+            1,
+            0.5,
+            0.25,
+            requests=1,
+        )
+        got = np.asarray(fn(q, g, ids, lengths, table, pool))
+        heads_ref = attention.qsa(
+            q,
+            g,
+            ids,
+            lengths,
+            jnp.broadcast_to(table, (tokens, n_pages)),
+            pool,
+            main_slot=1,
+            k_scale=0.5,
+            v_scale=0.25,
+        )
+        ref = np.asarray(projection.project_output(heads_ref, wo, oscale))
+    np.testing.assert_allclose(
+        got.astype(np.float32), ref.astype(np.float32), atol=0.02, rtol=0.02
+    )
+
+
+@pytest.mark.parametrize("fp8_weights", [False, True])
+def test_tp8_token_shard_8way_parity_at_r31(monkeypatch, fp8_weights):
+    """8-way tp8_qsa_token_select_step + all_gather + attend must match tp8_qsa_step."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import kv_prefill, serving
+
+    rng = np.random.default_rng(9100 + int(fp8_weights))
+    tokens = 512  # 512 // 8 = 64 rows per shard > 32 request slots
+    reqs = 32
+    page = 512
+    cols = 8
+    monkeypatch.setattr(
+        kv_prefill,
+        "qsa_cache_writes",
+        partial(kv_prefill.qsa_cache_writes, write_indexer=False),
+    )
+
+    def deterministic_select(q_in, cache, lens, comp, req_in, st_in, ctx_in, **kw):
+        n = len(q_in)
+        out = []
+        for i in range(n):
+            lim = jnp.maximum(lens[i] // 4, 1)
+            score_seed = jnp.sum(q_in[i].astype(jnp.int32)) & 7
+            row = (jnp.arange(512, dtype=jnp.int32) + score_seed) % lim
+            row = jnp.where(jnp.arange(512, dtype=jnp.int32) < (lens[i] // 4), row, -1)
+            out.append(row)
+        return jnp.stack(out, axis=0) if n else jnp.zeros((0, 512), jnp.int32)
+
+    monkeypatch.setattr(serving, "select_blocks", deterministic_select)
+
+    starts = np.zeros(reqs + 1, np.int32)
+    context = np.zeros(reqs, np.int32)
+    starts[1:32] = 4
+    starts[32] = 264
+    context[0] = 1024
+    context[31] = 2100
+    positions = np.zeros(tokens, np.int32)
+    positions[:4] = 1024 + np.arange(4)
+    positions[4:264] = 2100 + np.arange(260)
+
+    total_pages = 20
+    pool_init = np.zeros((total_pages, page, 1, 4, 256), dtype=float8_e4m3fn)
+    main_tab = np.zeros((reqs, cols), np.int32)
+    main_tab[0, :3] = [1, 2, 3]
+    main_tab[31, :6] = [4, 5, 6, 7, 8, 9]
+    comp_tab = main_tab.copy()
+    ring_ids = np.arange(reqs, dtype=np.int32)
+
+    hidden = jnp.asarray(rng.normal(0, 0.2, (tokens, 2560)).astype(bfloat16))
+    trig = jnp.asarray(rng.normal(0, 0.5, (4096, 128)).astype(bfloat16))
+    nq = jnp.asarray(rng.normal(0, 0.1, (256,)).astype(bfloat16))
+    nk = jnp.asarray(rng.normal(0, 0.1, (256,)).astype(bfloat16))
+    niq = jnp.asarray(rng.normal(0, 0.1, (128,)).astype(bfloat16))
+    nik = jnp.asarray(rng.normal(0, 0.1, (128,)).astype(bfloat16))
+    shapes = ((2560, 1536), (2560, 256), (2560, 256), (2560, 640), (768, 2560))
+    if fp8_weights:
+        ws = tuple(
+            jnp.asarray(rng.normal(0, 0.05, s).astype(float8_e4m3fn)) for s in shapes
+        )
+        scales = tuple(
+            jnp.asarray(rng.uniform(0.2, 0.7, (s[1],)).astype(np.float32))
+            for s in shapes
+        )
+    else:
+        ws = tuple(jnp.asarray(rng.normal(0, 0.02, s).astype(bfloat16)) for s in shapes)
+        scales = ()
+
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(),
+    ):
+        seeded_pool = jnp.asarray(
+            rng.integers(-2, 3, pool_init.shape).astype(float8_e4m3fn)
+        )
+        ref_pool, ref_y, ref_sel = serving.tp8_qsa_step(
+            hidden,
+            *ws,
+            nq,
+            nk,
+            niq,
+            nik,
+            jnp.asarray(positions),
+            trig,
+            seeded_pool,
+            jnp.asarray(starts),
+            jnp.asarray(context),
+            jnp.asarray(ring_ids),
+            jnp.asarray(main_tab.reshape(-1)),
+            jnp.asarray(comp_tab.reshape(-1)),
+            *scales,
+            max_query_len=4,
+            main_slot=1,
+            compressed_slot=2,
+            k_scale=0.5,
+            v_scale=0.75,
+        )
+        shard_blocks = []
+        out_pool = q_out = g_out = lengths_out = req_out = None
+        for r_idx in range(8):
+            p_r, q_r, g_r, l_r, rq_r, blk_r = serving.tp8_qsa_token_select_step(
+                hidden,
+                *ws[:4],
+                nq,
+                nk,
+                niq,
+                nik,
+                jnp.asarray(positions),
+                trig,
+                seeded_pool,
+                jnp.asarray(starts),
+                jnp.asarray(context),
+                jnp.asarray(ring_ids),
+                jnp.asarray(main_tab.reshape(-1)),
+                jnp.asarray(comp_tab.reshape(-1)),
+                jnp.asarray([r_idx], jnp.int32),
+                *scales[:4],
+                shard_size=8,
+                max_query_len=4,
+                main_slot=1,
+                compressed_slot=2,
+                k_scale=0.5,
+                v_scale=0.75,
+            )
+            shard_blocks.append(blk_r)
+            if r_idx == 0:
+                out_pool, q_out, g_out, lengths_out, req_out = (
+                    p_r,
+                    q_r,
+                    g_r,
+                    l_r,
+                    rq_r,
+                )
+        gathered_blocks = jnp.concatenate(shard_blocks, axis=0)
+        got_y, got_sel = serving.tp8_qsa_token_attend_step(
+            q_out,
+            g_out,
+            gathered_blocks,
+            lengths_out,
+            req_out,
+            jnp.asarray(starts),
+            jnp.asarray(context),
+            jnp.asarray(main_tab.reshape(-1)),
+            out_pool,
+            ws[4],
+            *(scales[4:5]),
+            max_query_len=4,
+            main_slot=1,
+            k_scale=0.5,
+            v_scale=0.75,
+        )
+    np.testing.assert_array_equal(
+        np.asarray(out_pool).view(np.uint8), np.asarray(ref_pool).view(np.uint8)
+    )
+    np.testing.assert_array_equal(np.asarray(got_sel), np.asarray(ref_sel))
+    np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))
+
+
+def _audit_closed_jaxpr_1d_smem(closed_jaxpr):
+    """Return every pallas_call name and assert all SMEM operands are 1D."""
+    names = []
+
+    def walk(cj):
+        jp = cj.jaxpr if hasattr(cj, "jaxpr") else cj
+        for eqn in jp.eqns:
+            if eqn.primitive.name == "pallas_call":
+                name = eqn.params.get("name") or ""
+                names.append(name)
+                gs = eqn.params.get("grid_mapping")
+                n_sp = getattr(gs, "num_scalar_prefetch", 0) if gs is not None else 0
+                for idx in range(n_sp):
+                    aval = eqn.invars[idx].aval
+                    assert aval.ndim == 1, (
+                        f"{name}: scalar_prefetch[{idx}] is {aval.shape} (must be 1D)"
+                    )
+                bm = getattr(gs, "block_mappings", ()) if gs is not None else ()
+                n_in = len(eqn.invars) - n_sp
+                for idx, mapping in enumerate(bm[:n_in]):
+                    ms = getattr(mapping, "memory_space", None)
+                    if ms == pltpu.SMEM:
+                        aval = eqn.invars[n_sp + idx].aval
+                        assert aval.ndim == 1, (
+                            f"{name}: SMEM in_spec[{idx}] is {aval.shape} (must be 1D)"
+                        )
+            for val in eqn.params.values():
+                if hasattr(val, "eqns") or hasattr(val, "jaxpr"):
+                    walk(val)
+                elif isinstance(val, (list, tuple)):
+                    for item in val:
+                        if hasattr(item, "eqns") or hasattr(item, "jaxpr"):
+                            walk(item)
+
+    walk(closed_jaxpr)
+    return names
+
+
 @pytest.mark.parametrize(
-    "tokens", [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    "tokens",
+    [4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 2048, 3072, 4096, 8192],
 )
 @pytest.mark.parametrize("fp8_weights", [False, True])
-@pytest.mark.parametrize("size,cols,exp_smem", [(3328, 82, 128), (128, 2051, 3072)])
-def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, size, cols, exp_smem):
-    """Audit all 10 c32 buckets (BF16 & FP8 weights, 3328 & 128 pages) on CPU."""
+@pytest.mark.parametrize(
+    "num_pages,size,cols",
+    [
+        (117438, 512, 515),  # Exact 61.57 GiB live c32 unified pool (> 16 GiB)!
+        (256, 3328, 82),
+        (256, 128, 2051),
+    ],
+)
+def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, num_pages, size, cols):
+    """Audit all 17 c32 buckets (unsharded & token-sharded, 61.57 GiB pool) on CPU."""
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
 
     reqs = 32
@@ -1222,8 +1635,7 @@ def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, size, cols, exp
     f32 = jnp.float32
     i32 = jnp.int32
     wdtype = fp8 if fp8_weights else bf16
-    # Keep pool < 16 GiB to prove multi-request long_prefill still forces IDs.
-    pool = st((256, size, 1, 4, 256), fp8)
+    pool = st((num_pages, size, 1, 4, 256), fp8)
     scales = (
         (
             st((1536,), f32),
@@ -1265,41 +1677,56 @@ def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, size, cols, exp
                 compressed_slot=3,
             )
         )(*args)
+        names = _audit_closed_jaxpr_1d_smem(jaxpr)
+        assert "qsa_tp8_paged" in names
+        assert "qsa_tp8_packed_scores" not in names
+        if tokens > reqs * 4:
+            assert "qsa_tp8_packed_prefill" in names
+        if num_pages * size * 4 * 256 > 16 * 2**30:
+            # On the 61.57 GiB c32 pool, cached non-dense requests must never
+            # enter the 1-KiB scalar-DMA qsa_paged_prefill_direct path.
+            assert "qsa_paged_prefill_direct" not in names
 
-    found_packed = []
-    found_paged = []
-    found_topk = []
+        # Also audit 8-way token-sharded SP graph ops for SP buckets >= 1024.
+        if tokens in (1024, 2048, 3072, 4096, 8192) and size == 512:
+            sel_args = (
+                *args[:5],
+                *args[6:18],
+                st((1,), i32),
+                *scales[:4],
+            )
+            sel_jp = jax.make_jaxpr(
+                partial(
+                    serving.tp8_qsa_token_select_step,
+                    shard_size=8,
+                    max_query_len=4,
+                    main_slot=1,
+                    compressed_slot=3,
+                )
+            )(*sel_args)
+            sel_names = _audit_closed_jaxpr_1d_smem(sel_jp)
+            assert "qsa_tp8_packed_scores" not in sel_names
 
-    def walk(closed_jaxpr):
-        jp = closed_jaxpr.jaxpr if hasattr(closed_jaxpr, "jaxpr") else closed_jaxpr
-        for eqn in jp.eqns:
-            name = eqn.params.get("name") or ""
-            if eqn.primitive.name == "pallas_call":
-                if name == "qsa_tp8_packed_scores":
-                    found_packed.append(eqn)
-                elif name == "qsa_tp8_paged":
-                    found_paged.append(eqn)
-            if "sc_stream_radix_topk" in name or "sc_resident_topk" in name:
-                found_topk.append(name)
-            for val in eqn.params.values():
-                if hasattr(val, "eqns") or hasattr(val, "jaxpr"):
-                    walk(val)
-                elif isinstance(val, (list, tuple)):
-                    for item in val:
-                        if hasattr(item, "eqns") or hasattr(item, "jaxpr"):
-                            walk(item)
-
-    walk(jaxpr)
-    assert len(found_paged) >= 1
-    # Verify qsa_tp8_paged uses chunked pipelined SMEM IDs (multiple of 1024).
-    for paged_eqn in found_paged:
-        kv_smem_shape = paged_eqn.params["jaxpr"].invars[4].aval.shape
-        assert kv_smem_shape in ((64 * 512,), (16 * 512,))
-        assert kv_smem_shape[0] % 1024 == 0
-    if tokens > reqs * 4:
-        assert len(found_packed) == 1
-        assert found_packed[0].invars[5].aval.shape == (32, exp_smem)
-        assert found_packed[0].params["jaxpr"].invars[8].aval.shape == (exp_smem,)
-        assert "sc_stream_radix_topk_ids" in found_topk
-        if tokens % 1024 != 0:
-            assert "sc_stream_radix_topk_gather" not in found_topk
+            att_args = (
+                st((tokens, 3, 256), bf16),
+                st((tokens, 3, 256), bf16),
+                st((tokens, 512), i32),
+                st((tokens,), i32),
+                st((tokens,), i32),
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs * cols,), i32),
+                pool,
+                st((768, 2560), wdtype),
+                *(scales[4:5]),
+            )
+            att_jp = jax.make_jaxpr(
+                partial(
+                    serving.tp8_qsa_token_attend_step,
+                    max_query_len=4,
+                    main_slot=1,
+                )
+            )(*att_args)
+            att_names = _audit_closed_jaxpr_1d_smem(att_jp)
+            assert "qsa_tp8_packed_prefill" in att_names
+            assert "qsa_tp8_paged" in att_names

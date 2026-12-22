@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from ..pooled_qsa import select_blocks
+from ..pooled_qsa import select_blocks, token_shard_selection
 from ..qsa_rpa import selected_tokens
 from ..request_types import short_request_prefix_tokens
 from . import (
@@ -26,6 +26,64 @@ from .qsa_contiguous_prefill import (
     MASK_LIMIT,
     dense_history,
 )
+
+
+def _attend_mixed(
+    q: jax.Array,
+    g: jax.Array,
+    blocks: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    main: jax.Array,
+    cache: jax.Array,
+    wo: jax.Array,
+    output_scale: jax.Array | None,
+    *,
+    max_query_len: int,
+    mask_max_len: int,
+    k_scale: float,
+    v_scale: float,
+    main_slot: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    tokens = len(q)
+    common = dict(k_scale=k_scale, v_scale=v_scale, main_slot=main_slot)
+    capacity = len(context) * max_query_len
+    if tokens > max(128, capacity):
+        # Short rows consume the same four-token cache as prefill.
+        # Clipping starts removes whole requests without shifting Q/G,
+        # copying cache pages or expanding the table to T rows.
+        prefix = short_request_prefix_tokens(starts, capacity)
+        live = jnp.arange(capacity) < prefix
+        short_output = attention.qsa(
+            q[:capacity],
+            g[:capacity],
+            blocks[:capacity],
+            jnp.where(live, lengths[:capacity], 0),
+            main[req[:capacity]],
+            cache,
+            **common,
+        )
+        y, cache = qsa_prefill(
+            q,
+            g,
+            blocks,
+            jnp.maximum(starts, prefix),
+            context,
+            main,
+            cache,
+            wo,
+            output_scale=output_scale,
+            mask_max_len=mask_max_len,
+            **common,
+        )
+        short_output = project_output(short_output, wo, output_scale)
+        y = y.at[:capacity].set(jnp.where(live[:, None], short_output, y[:capacity]))
+        return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+    heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
+    y = project_output(heads, wo, output_scale)
+    return cache, y, selected_tokens(blocks, lengths, 2048, 4)
 
 
 def tp8_qsa_step(
@@ -79,8 +137,7 @@ def tp8_qsa_step(
     limit = min(262144, min(main.shape[1], comp.shape[1]) * size, len(trig))
 
     custom_limits = mask_max_len != MASK_LIMIT
-    prefill_batch = tokens > len(context) * max_query_len
-    split_long = prefill_batch and limit > mask_max_len and not custom_limits
+    split_long = tokens > 8192 and limit > mask_max_len and not custom_limits
 
     def packed(cache):
         # All requests write the same grouped layout, including partial
@@ -156,42 +213,22 @@ def tp8_qsa_step(
                 max_query_len=max_query_len,
             )
             q, g = query_gate(hidden, wqg, nq, positions, trig, scale=qg_scale)
-            capacity = len(context) * max_query_len
-            if tokens > max(128, capacity) and output_scale is None:
-                # Short rows consume the same four-token cache as prefill.
-                # Clipping starts removes whole requests without shifting Q/G,
-                # copying cache pages or expanding the table to T rows.
-                prefix = short_request_prefix_tokens(starts, capacity)
-                live = jnp.arange(capacity) < prefix
-                short_output = attention.qsa(
-                    q[:capacity],
-                    g[:capacity],
-                    blocks[:capacity],
-                    jnp.where(live, lengths[:capacity], 0),
-                    main[req[:capacity]],
-                    cache,
-                    **common,
-                )
-                y, cache = qsa_prefill(
-                    q,
-                    g,
-                    blocks,
-                    jnp.maximum(starts, prefix),
-                    context,
-                    main[:, :cols],
-                    cache,
-                    wo,
-                    mask_max_len=mask_max_len,
-                    **common,
-                )
-                short_output = project_output(short_output, wo, None)
-                y = y.at[:capacity].set(
-                    jnp.where(live[:, None], short_output, y[:capacity])
-                )
-                return cache, y, selected_tokens(blocks, lengths, 2048, 4)
-            heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
-            y = project_output(heads, wo, output_scale)
-            return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+            return _attend_mixed(
+                q,
+                g,
+                blocks,
+                lengths,
+                req,
+                starts,
+                context,
+                main[:, :cols],
+                cache,
+                wo,
+                output_scale,
+                max_query_len=max_query_len,
+                mask_max_len=mask_max_len,
+                **common,
+            )
 
         if split_long:
             return jax.lax.cond(
@@ -238,8 +275,9 @@ def tp8_qsa_step(
     if limit > tokens:
         cached = single & (starts[1] == tokens) & (context[0] > 0)
         cached &= (context[0] % 128 == 0) & (context[0] <= limit - tokens)
-        mode = jnp.where(cached, len(paths), mode)
-        paths.append(lambda c: prefill(c, past=context[0]))
+        if pool.nbytes <= 16 * 2**30:
+            mode = jnp.where(cached, len(paths), mode)
+            paths.append(lambda c: prefill(c, past=context[0]))
         if (
             tokens == 8192
             and size % 256 == 0
@@ -249,3 +287,139 @@ def tp8_qsa_step(
             mode = jnp.where(cached & dense_history(context[0]), len(paths), mode)
             paths.append(lambda c: prefill(c, past=context[0], dense=True))
     return jax.lax.switch(mode, paths, pool)
+
+
+def tp8_qsa_token_select_step(
+    hidden: jax.Array,
+    wqg: jax.Array,
+    wk: jax.Array,
+    wv: jax.Array,
+    wi: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shard_index: jax.Array,
+    qg_scale: jax.Array | None = None,
+    key_scale: jax.Array | None = None,
+    value_scale: jax.Array | None = None,
+    index_scale: jax.Array | None = None,
+    compress_ratio: int = 4,
+    token_topk: int = 2048,
+    norm_eps: float = 1e-6,
+    rotary_dim: int = 64,
+    shard_size: int = 8,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Write KV/indexer caches, project Q/G and score this TP rank's token shard."""
+    if (compress_ratio, token_topk, norm_eps, rotary_dim) != (4, 2048, 1e-6, 64):
+        raise ValueError("Unsupported TP8 QSA indexer or rotary geometry")
+    main = main_table.reshape(len(context), -1)
+    comp = compressed_table.reshape(len(context), -1)
+    ring = ring_ids.reshape(len(context), -1)[:, 0]
+    dummy_wo = jnp.zeros((768, 2560), jnp.bfloat16)
+    weights = Weights(wqg, wk, wv, wi, dummy_wo, nq, nk, niq, nik)
+    weights.validate((qg_scale, key_scale, value_scale, index_scale, None))
+    cache, iq, req, lengths = kv_prefill.project_and_write(
+        hidden,
+        weights.kv,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring,
+        main,
+        comp,
+        scales=(key_scale, value_scale, index_scale),
+        max_query_len=max_query_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        compressed_slot=compressed_slot,
+    )
+    q, g = query_gate(hidden, wqg, nq, positions, trig, scale=qg_scale)
+
+    def _select(q_shard, *, lengths, req, starts, context, max_query_len):
+        return select_blocks(
+            q_shard,
+            cache,
+            lengths,
+            comp,
+            req,
+            starts,
+            context,
+            ratio=4,
+            block_topk=512,
+            slot=compressed_slot,
+            max_query_len=max_query_len,
+        )
+
+    blocks = token_shard_selection(
+        _select,
+        iq,
+        lengths,
+        req,
+        starts,
+        context,
+        max_query_len,
+        (shard_index, shard_size),
+    )
+    return cache, q, g, lengths, req, blocks
+
+
+def tp8_qsa_token_attend_step(
+    q: jax.Array,
+    g: jax.Array,
+    blocks: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    main_table: jax.Array,
+    pool: jax.Array,
+    wo: jax.Array,
+    output_scale: jax.Array | None = None,
+    compress_ratio: int = 4,
+    token_topk: int = 2048,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    mask_max_len: int = MASK_LIMIT,
+) -> tuple[jax.Array, jax.Array]:
+    """Attend all tokens with all-gathered Top-512 block IDs on local TP8 KV planes."""
+    if (compress_ratio, token_topk) != (4, 2048):
+        raise ValueError("Unsupported TP8 QSA attention geometry")
+    main = main_table.reshape(len(context), -1)
+    _, y, selected = _attend_mixed(
+        q,
+        g,
+        blocks,
+        lengths,
+        req,
+        starts,
+        context,
+        main,
+        pool,
+        wo,
+        output_scale,
+        max_query_len=max_query_len,
+        mask_max_len=mask_max_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+    )
+    return y, selected

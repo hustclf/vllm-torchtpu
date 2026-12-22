@@ -452,9 +452,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             ).to(device=device),
             persistent=False,
         )
-        self.token_shard = not self.tp8_pipeline and self._token_shard_mode(
-            tp_size, pooled, max_num_seqs
-        )
+        self.token_shard = self._token_shard_mode(tp_size, pooled, max_num_seqs)
         # VLLM_TPU_QSA_MAIN_KV_DCP: target layers split their main KV over TP
         # rank pairs sharing a KV head; the MTP draft keeps whole pages unless
         # VLLM_TPU_QSA_MTP_KV_DCP splits it the same way.
@@ -624,11 +622,26 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     "TP8 QSA needs 128-aligned FP8 pages and a valid KV slot"
                 )
             self._tp8_op = partial(build_tp8_qsa_op(), **keywords)
+            self._tp8_token_shard_op = None
+            if getattr(self, "token_shard", False):
+                from vllm.distributed import get_tp_group
+
+                from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
+                    build_tp8_qsa_token_shard_op,
+                )
+
+                group = get_tp_group()
+                assert int(group.world_size) == self.tp_size
+                assert int(group.rank_in_group) == self.tp_rank
+                self._tp8_token_shard_op = partial(
+                    build_tp8_qsa_token_shard_op(group), **keywords
+                )
             logger.info_once(
                 "TP8 QSA prefill enabled, 3 Q heads and 1 KV head "
-                "per rank, dense FP8=%s, page size %s",
+                "per rank, dense FP8=%s, page size %s, token_shard=%s",
                 self.dense_fp8,
                 pool.shape[1],
+                self._tp8_token_shard_op is not None,
             )
             return
         self._op = partial(build_pooled_qsa_op(), **keywords)
@@ -1051,7 +1064,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             scales = (
                 tuple(p.weight_scale for p in projections) if self.dense_fp8 else ()
             )
-            output, selected = self._tp8_op(
+            tp8_shard_op = getattr(self, "_tp8_token_shard_op", None)
+            if token_shard and tp8_shard_op is not None:
+                op = partial(tp8_shard_op, shard_index=self.token_shard_index)
+            else:
+                op = self._tp8_op
+            output, selected = op(
                 hidden,
                 *weights,
                 self.q_norm.weight,

@@ -9,11 +9,14 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .cache import key_component, page_size
+from .kv_prefill import _smem_row_width
 from .qsa_paged_prefill import _attend
 
 
-def _physical(ids, table, groups):
-    pages = jnp.take_along_axis(table, ids // groups, axis=1)
+def _physical(ids, table, groups, num_pages):
+    pages = jnp.clip(
+        jnp.take_along_axis(table, ids // groups, axis=1), 0, num_pages - 1
+    )
     return pages * (4 * groups) + ids % groups
 
 
@@ -44,18 +47,37 @@ def qsa(
         raise ValueError("Expected 512 IDs or two FP8 component planes")
     full = lengths[:, None] // 4
     tail = jnp.where(lengths[:, None] % 4 != 0, full, 0)
-    tails = _physical(tail, table, groups).reshape(-1)
+    num_pages = len(pool)
+    tails = _physical(tail, table, groups, num_pages).reshape(-1)
     if direct:
         live = jnp.arange(512)[None, :] < full
         # Keep each query's 512 IDs contiguous. A tiled [tokens, 512] row
         # would require strided transfers to scalar memory.
         gathered = _physical(
-            jnp.where(live, jnp.maximum(gathered, 0), 0), table, groups
+            jnp.where(live, jnp.maximum(gathered, 0), 0),
+            table,
+            groups,
+            num_pages,
         ).reshape(-1)
     scale = k_scale * math.log2(math.e) / 16
 
-    if direct and tokens >= 16 and tokens % 16 == 0:
-        chunk = 64 if tokens % 64 == 0 else 16
+    if direct and tokens > 0:
+        padded = pl.cdiv(max(tokens, 16), 16) * 16
+        pad_rows = padded - tokens
+        if pad_rows:
+            query_in = jnp.pad(query, ((0, pad_rows), (0, 0), (0, 0)))
+            gate_in = jnp.pad(gate, ((0, pad_rows), (0, 0), (0, 0)))
+            lengths_in = jnp.pad(lengths, (0, pad_rows))
+            tails_in = jnp.pad(tails, (0, pad_rows))
+            gathered_in = jnp.pad(gathered, (0, pad_rows * 512))
+        else:
+            query_in, gate_in = query, gate
+            lengths_in, tails_in, gathered_in = lengths, tails, gathered
+        pf_width = _smem_row_width(padded)
+        if pf_width > padded:
+            lengths_in = jnp.pad(lengths_in, (0, pf_width - padded))
+            tails_in = jnp.pad(tails_in, (0, pf_width - padded))
+        chunk = 64 if padded % 64 == 0 else 16
         depth = 4
 
         def ring_kernel(
@@ -140,8 +162,7 @@ def qsa(
                     )
                     valid = jnp.arange(2048) < count * 4
                     tail_kv = tuple(
-                        tail_ring[slot, side].astype(jnp.bfloat16)
-                        for side in range(2)
+                        tail_ring[slot, side].astype(jnp.bfloat16) for side in range(2)
                     )
                     out[i] = _attend(
                         q[i], g[i], key, value, valid, tail_kv, n % 4, scale, v_scale
@@ -156,7 +177,7 @@ def qsa(
             ring_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
-                grid=(tokens // chunk,),
+                grid=(padded // chunk,),
                 in_specs=[
                     chunk_heads,
                     chunk_heads,
@@ -173,9 +194,16 @@ def qsa(
                     pltpu.SemaphoreType.DMA((depth,)),
                 ],
             ),
-            out_shape=jax.ShapeDtypeStruct(query.shape, query.dtype),
+            out_shape=jax.ShapeDtypeStruct(query_in.shape, query_in.dtype),
             name="qsa_tp8_paged",
-        )(lengths, tails, query, gate, gathered, pool.reshape(-1, 4, 256))
+        )(
+            lengths_in,
+            tails_in,
+            query_in,
+            gate_in,
+            gathered_in,
+            pool.reshape(-1, 4, 256),
+        )[:tokens]
 
     def kernel(lens, last, q, g, kv, carrier, out, buf, tail_buf, sem):
         row = pl.program_id(0)
@@ -240,9 +268,7 @@ def qsa(
                     dma.wait()
 
             tail = tuple(tail_buf[i].astype(jnp.bfloat16) for i in range(2))
-            out[0] = _attend(
-                q[0], g[0], key, value, valid, tail, n % 4, scale, v_scale
-            )
+            out[0] = _attend(q[0], g[0], key, value, valid, tail, n % 4, scale, v_scale)
 
     heads = pl.BlockSpec((1, 3, 256), lambda i, *_: (i, 0, 0))
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)

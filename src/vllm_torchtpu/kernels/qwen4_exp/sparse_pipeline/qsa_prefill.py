@@ -19,7 +19,7 @@ from ..block_sparse_gqa_prefill import (
 from ..row_segments import copy_row_segments
 from . import qsa_prefill_pipeline
 from .cache import key_component, page_size
-from .projection import project_tile
+from .projection import project_output, project_tile
 from .qsa_contiguous_prefill import (
     FULL_PREFIX,
     MASK_LIMIT,
@@ -131,6 +131,7 @@ def _attention(
     w_o,
     plan,
     *,
+    output_scale=None,
     aligned,
     q_rows,
     mask_max_len,
@@ -228,6 +229,7 @@ def _attention(
         topk,
         pool,
         weight,
+        out_scale_ref,
         scale_ref,
         out,
         buf,
@@ -253,13 +255,17 @@ def _attention(
         offset = first[b] % 8
         low = pl.multiple_of(first[b] - offset, 8)
         count = pl.multiple_of(pl.cdiv(last - pos + offset, 8) * 8, 8)
-        topk_dma = pltpu.make_async_copy(
-            topk.at[pl.ds(low, count), :], selected.at[pl.ds(0, count), :], mask_sem
-        )
+
+        def make_topk_dma():
+            return pltpu.make_async_copy(
+                topk.at[pl.ds(low, count), :],
+                selected.at[pl.ds(0, count), :],
+                mask_sem,
+            )
 
         @pl.when(direct_mask)
         def start_topk():
-            topk_dma.start()
+            make_topk_dma().start()
 
         def transfer(slot, tile, limit, *, wait):
             # A 512-token tile can straddle physical pages. Never dereference
@@ -330,7 +336,7 @@ def _attention(
 
         @pl.when(direct_mask)
         def read_topk():
-            topk_dma.wait()
+            make_topk_dma().wait()
             ids = pltpu.roll(selected[...], q_rows + 8 - offset, 0)[:q_rows, :]
             _topk_mask(ids, masks, pos, last)
 
@@ -373,9 +379,14 @@ def _attention(
             acc,
         )
         partial = heads.reshape(q_rows, 768)
-        out[...] = project_tile(partial, weight[...], None) if aligned else partial
+        if aligned:
+            w_scale = None if out_scale_ref is None else out_scale_ref[...]
+            out[...] = project_tile(partial, weight[...], w_scale)
+        else:
+            out[...] = partial
 
     head_spec = pl.BlockSpec((1, 3, q_rows, 256), lambda b, *_: (b, 0, 0, 0))
+    has_out_scale = aligned and output_scale is not None
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -392,6 +403,7 @@ def _attention(
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec(w_o.shape, lambda *_: (0, 0)) if aligned else None,
+                pl.BlockSpec((2560,), lambda *_: (0,)) if has_out_scale else None,
                 pl.BlockSpec(scales.shape, lambda *_: (0, 0)),
             ],
             out_specs=pl.BlockSpec((q_rows, width), lambda b, *_: (b, 0)),
@@ -426,9 +438,10 @@ def _attention(
         heads(q),
         heads(gate),
         bits,
-        jnp.pad(blocks, ((0, -len(blocks) % 8), (0, 0))),
+        jnp.pad(blocks, ((0, 8 + (-len(blocks) % 8)), (0, 0))),
         cache.reshape(len(cache), 4, size // 4, 4, 256),
         w_o if aligned else None,
+        output_scale if has_out_scale else None,
         scales,
     )
 
@@ -785,7 +798,9 @@ def _stream_prefill(
     )
 
 
-def _scheduled_prefill(starts, context, tokens, mask_max_len, attend, w_o):
+def _scheduled_prefill(
+    starts, context, tokens, mask_max_len, attend, w_o, output_scale=None
+):
     """Handle history, partial blocks and compact KV traversal."""
     # Short prefill buckets would otherwise compute a full 256 rows for
     # every small fragment. Keep the larger tile for long contiguous spans.
@@ -828,7 +843,7 @@ def _scheduled_prefill(starts, context, tokens, mask_max_len, attend, w_o):
         )
         # Gather valid heads first. Avoid projecting 128 or 256 rows for
         # each short request and copying the wider projected padding.
-        return project_tile(result.reshape(tokens, 768), w_o, None)
+        return project_output(result.reshape(tokens, 3, 256), w_o, output_scale)
 
     if tokens % q_rows == 0:
         # If the rounded spans exactly cover a full bucket, all are aligned.
@@ -847,6 +862,7 @@ def qsa_prefill(
     cache: jax.Array,
     w_o: jax.Array,
     *,
+    output_scale: jax.Array | None = None,
     mask_max_len: int = MASK_LIMIT,
     main_slot: int = -1,
     k_scale: float | jax.Array = 1.0,
@@ -860,13 +876,23 @@ def qsa_prefill(
     tokens, requests = len(q), len(context)
     if not FULL_PREFIX <= mask_max_len <= MASK_LIMIT:
         raise ValueError("Expected 2048 <= mask_max_len <= 8192")
+    valid_wo = (
+        w_o.dtype == jnp.bfloat16
+        if output_scale is None
+        else (
+            w_o.dtype == jnp.float8_e4m3fn
+            and output_scale.shape == (2560,)
+            and output_scale.dtype == jnp.float32
+        )
+    )
     if (
         q.shape != (tokens, 3, 256)
         or gate.shape != q.shape
         or w_o.shape != (768, 2560)
-        or any(x.dtype != jnp.bfloat16 for x in (q, gate, w_o))
+        or any(x.dtype != jnp.bfloat16 for x in (q, gate))
+        or not valid_wo
     ):
-        raise ValueError("Expected BF16 Q/G [T,3,256] and W_O [768,2560]")
+        raise ValueError("Expected BF16 Q/G [T,3,256] and BF16/FP8 W_O [768,2560]")
     if (
         not requests
         or starts.shape != (requests + 1,)
@@ -892,6 +918,7 @@ def qsa_prefill(
         main_table,
         cache,
         w_o,
+        output_scale=output_scale,
         mask_max_len=mask_max_len,
         main_slot=main_slot,
         k_scale=k_scale,
@@ -905,11 +932,17 @@ def qsa_prefill(
         mask_max_len,
         attend,
         w_o,
+        output_scale,
     )
     # Streaming consumes exactly one full KV tile per Q tile. Prefix hits,
     # partial requests and clipped short requests need the scheduled traversal.
     limit = min(tokens, main_table.shape[1] * page_size(cache), mask_max_len)
-    if tokens % _KV == 0 and limit >= _KV and tokens <= requests * limit:
+    if (
+        output_scale is None
+        and tokens % _KV == 0
+        and limit >= _KV
+        and tokens <= requests * limit
+    ):
         sizes = jnp.diff(starts)
         stream = (
             (starts[0] == 0)

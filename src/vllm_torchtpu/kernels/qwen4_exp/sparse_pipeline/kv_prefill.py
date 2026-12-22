@@ -85,8 +85,13 @@ def kv_proj_indexer_prefill(
         or not 0 <= compressed_slot < 8
     ):
         raise ValueError("Expected single-request TP8 page tables and a valid slot")
+    table_width = _smem_row_width(main_table.shape[1])
+    pad_cols = table_width - main_table.shape[1]
+    main_1d = jnp.pad(main_table, ((0, 0), (0, pad_cols))).reshape(-1)
+    comp_1d = jnp.pad(compressed_table, ((0, 0), (0, pad_cols))).reshape(-1)
     if runtime:
         ring_ids = jnp.concatenate((ring_ids, start_position.reshape(1)))
+    ring_1d = jnp.pad(ring_ids, (0, 128 - len(ring_ids)))
     fresh = not runtime and static_past == 0
     tiles = t // 128
     phases = 8 if fresh and t == 8192 else (4 if t % 2048 == 0 else 2)
@@ -198,7 +203,7 @@ def kv_proj_indexer_prefill(
                 columns = slice(None)
                 c = cp(
                     old.at[
-                        pl.ds(it[0, p] * page_size + compressed_slot * page_rows, n),
+                        pl.ds(it[p] * page_size + compressed_slot * page_rows, n),
                         columns,
                     ],
                     kbuf.at[pl.ds(p * page_rows, n), :],
@@ -275,15 +280,13 @@ def kv_proj_indexer_prefill(
             for j in range(x_rows // span):
                 logical = past + i * x_rows + j * span
                 page, offset = logical // page_size, logical % page_size
-                start = mt[0, page] * page_size + offset // 4
+                start = mt[page] * page_size + offset // 4
                 for side in range(2):
                     src = main.at[slot, side, pl.ds(j * span // 4, span // 4)]
                     addr = start + (component + side) * (page_size // 4)
                     dst = main_out.at[pl.ds(pl.multiple_of(addr, span // 4), span // 4)]
                     submit(cp(src, dst, 18 + slot))
-                base = (
-                    it[0, page] * page_size + compressed_slot * page_rows + offset // 8
-                )
+                base = it[page] * page_size + compressed_slot * page_rows + offset // 8
                 size = span // 8
                 src = pl.ds(pl.multiple_of(logical // 8, size), size)
                 dst = pl.ds(pl.multiple_of(base, size), size)
@@ -596,10 +599,7 @@ def kv_proj_indexer_prefill(
         pltpu.VMEM(w_index_qk.shape, w_index_qk.dtype),
     )
     scratch = [
-        *[
-            pltpu.SMEM(a.shape, a.dtype)
-            for a in (main_table, compressed_table, ring_ids)
-        ],
+        *[pltpu.SMEM(a.shape, a.dtype) for a in (main_1d, comp_1d, ring_1d)],
         *projection_scratch,
         pltpu.VMEM(norm_k.shape, norm_k.dtype),
         pltpu.VMEM(norm_iq.shape, norm_iq.dtype),
@@ -636,9 +636,9 @@ def kv_proj_indexer_prefill(
         ),
         name="kv_indexer_prefill",
     )(
-        main_table,
-        compressed_table,
-        ring_ids,
+        main_1d,
+        comp_1d,
+        ring_1d,
         x,
         w_k,
         w_v,
@@ -731,6 +731,7 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
     row_width = _smem_row_width(table.shape[1])
     if table.shape[1] < row_width:
         table = jnp.pad(table, ((0, 0), (0, row_width - table.shape[1])))
+    table_1d = table.reshape(-1)
     offsets = jnp.arange(blocks + 1, dtype=jnp.int32) * rows
     first = jnp.searchsorted(starts[1:], offsets, side="right")
     q = jnp.pad(iq, ((0, blocks * rows - t), (0, 0), (0, 0)))
@@ -764,7 +765,9 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
 
                 @pl.when((end > jnp.maximum(begin, base)) & (live > 0))
                 def rank():
-                    pltpu.async_copy(ids.at[r], pages_buf, sem).wait()
+                    pltpu.async_copy(
+                        ids.at[pl.ds(r * row_width, row_width)], pages_buf, sem
+                    ).wait()
                     keys[...] = jnp.zeros(keys.shape, pool.dtype)
                     n = jnp.minimum(pages, pl.cdiv(live, groups))
 
@@ -821,5 +824,13 @@ def packed_scores(iq, pool, table, starts, context, *, capacity, slot):
         ),
         out_shape=jax.ShapeDtypeStruct((blocks * rows, padded), jnp.float32),
         name="qsa_tp8_packed_scores",
-    )(starts, context, first, last, pool.reshape(-1, 4, 256), table, q.reshape(-1, 128))
+    )(
+        starts,
+        context,
+        first,
+        last,
+        pool.reshape(-1, 4, 256),
+        table_1d,
+        q.reshape(-1, 128),
+    )
     return jax.lax.bitcast_convert_type(scores[:t, :capacity], jnp.int32)

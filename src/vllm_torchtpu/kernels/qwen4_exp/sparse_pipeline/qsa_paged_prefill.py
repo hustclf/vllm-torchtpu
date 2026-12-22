@@ -156,7 +156,9 @@ def qsa(
             count = 512 if all_full else jnp.minimum((offset + i + 1) // 4, 512)
             if not wait:
                 pltpu.async_copy(
-                    kv.at[base + i], ids.at[slot], sem.at[depth + 1]
+                    kv.at[pl.ds((base + i) * 512, 512)],
+                    ids.at[pl.ds(slot * 512, 512)],
+                    sem.at[depth + 1],
                 ).wait()
 
                 @pl.when(count < 512)
@@ -165,7 +167,7 @@ def qsa(
 
             @pl.loop(0, count)
             def group(j):
-                logical = ids[slot, j]
+                logical = ids[slot * 512 + j]
                 physical = pages[logical // (page // 4)] * page + logical % (page // 4)
                 for side in range(2):
                     dma = pltpu.make_async_copy(
@@ -237,7 +239,7 @@ def qsa(
             scratch_shapes=[
                 pltpu.VMEM((depth, *row_shape), pool.dtype),
                 pltpu.VMEM((2, _ROWS // 4, 4, 256), pool.dtype),
-                pltpu.SMEM((depth, 512), jnp.int32) if direct else None,
+                pltpu.SMEM((depth * 512,), jnp.int32) if direct else None,
                 pltpu.VMEM((_ROWS, 3, 256), jnp.bfloat16),
                 pltpu.VMEM((_ROWS, 3, 256), jnp.bfloat16),
                 pltpu.VMEM((_ROWS, 3, 256), jnp.bfloat16),
@@ -253,7 +255,7 @@ def qsa(
         metadata,
         query.transpose(1, 0, 2),
         gate.transpose(1, 0, 2),
-        gathered,
+        gathered.reshape(-1) if direct else gathered,
         pool.reshape(-1, 4, 256),
         o_proj_weight,
         output_scale,

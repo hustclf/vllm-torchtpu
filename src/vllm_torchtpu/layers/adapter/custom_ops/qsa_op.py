@@ -190,9 +190,7 @@ def build_tp8_qsa_op():
         tp8_qsa_step,
     )
 
-    op = pallas.jax_op(
-        "qwen4_exp::tp8_qsa", tp8_qsa_step, donate_argnums=(12,)
-    )
+    op = pallas.jax_op("qwen4_exp::tp8_qsa", tp8_qsa_step, donate_argnums=(12,))
 
     @op.register_fake
     def fake(
@@ -245,6 +243,177 @@ def build_tp8_qsa_op():
         updated, output, blocks = op(*args, **kwargs)
         args[12].copy_(updated)
         return output, blocks
+
+    return run
+
+
+@functools.cache
+def _tp8_token_shard_ops():
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.serving import (
+        MASK_LIMIT,
+        tp8_qsa_token_attend_step,
+        tp8_qsa_token_select_step,
+    )
+
+    select = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_token_select",
+        tp8_qsa_token_select_step,
+        donate_argnums=(11,),
+    )
+
+    @select.register_fake
+    def select_fake(
+        hidden,
+        wqg,
+        wk,
+        wv,
+        wi,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        qg_scale=None,
+        key_scale=None,
+        value_scale=None,
+        index_scale=None,
+        compress_ratio=4,
+        token_topk=2048,
+        norm_eps=1e-6,
+        rotary_dim=64,
+        shard_size=8,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens = hidden.shape[0]
+        return (
+            torch.empty_like(pool),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty(
+                (tokens // shard_size, token_topk // compress_ratio),
+                dtype=torch.int32,
+            ),
+        )
+
+    attend = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_token_attend",
+        tp8_qsa_token_attend_step,
+    )
+
+    @attend.register_fake
+    def attend_fake(
+        q,
+        g,
+        blocks,
+        lengths,
+        req,
+        starts,
+        context,
+        main_table,
+        pool,
+        wo,
+        output_scale=None,
+        compress_ratio=4,
+        token_topk=2048,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+        mask_max_len=MASK_LIMIT,
+    ):
+        tokens = q.shape[0]
+        return (
+            q.new_empty((tokens, wo.shape[1]), dtype=torch.bfloat16),
+            lengths.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    return select, attend
+
+
+def build_tp8_qsa_token_shard_op(tp_group):
+    """TP8 Plane-Major QSA with the replicated indexer sharded 8-way by token."""
+    world = int(tp_group.world_size)
+    select, attend = _tp8_token_shard_ops()
+
+    def run(*args, shard_index, **kwargs):
+        tokens, slots = args[0].shape[0], args[14].shape[0]
+        assert tokens % world == 0 and tokens // world > slots, (
+            f"TP8 token-sharded indexer: {tokens} tokens do not shard over "
+            f"TP {world} with more rows than {slots} request slots"
+        )
+        args = list(args)
+        for index in (10, 13, 14, 15, 16, 17):
+            args[index] = args[index].to(torch.int32)
+        shard_index = shard_index.to(torch.int32)
+        wo = args[5]
+        scales = args[18:23]
+        select_scales = scales[:4]
+        output_scale = scales[4] if len(scales) == 5 else None
+        pool = args[12]
+        select_args = (*args[:5], *args[6:18], shard_index, *select_scales)
+        select_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "norm_eps",
+                "rotary_dim",
+                "k_scale",
+                "v_scale",
+                "compressed_slot",
+                "main_slot",
+                "max_query_len",
+            )
+            if name in kwargs
+        }
+        updated, q, g, lengths, req, local_blocks = select(
+            *select_args, shard_size=world, **select_kw
+        )
+        pool.copy_(updated)
+        blocks = _all_gather_ranks(local_blocks, tp_group).reshape(tokens, -1)
+        attend_args = (
+            q,
+            g,
+            blocks,
+            lengths,
+            req,
+            args[13],
+            args[14],
+            args[16],
+            pool,
+            wo,
+            *((output_scale,) if output_scale is not None else ()),
+        )
+        attend_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "k_scale",
+                "v_scale",
+                "main_slot",
+                "max_query_len",
+                "mask_max_len",
+            )
+            if name in kwargs
+        }
+        return attend(*attend_args, **attend_kw)
 
     return run
 
@@ -987,7 +1156,9 @@ def _dcp_ops():
         dcp_combine_step,
     )
 
-    step = pallas.jax_op("qwen4_exp::pooled_qsa_dcp", pooled_qsa_dcp_step, donate_argnums=(10,))
+    step = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_dcp", pooled_qsa_dcp_step, donate_argnums=(10,)
+    )
 
     def partial_shapes(qgate, nq, positions, pool, ratio, topk):
         tokens, head_dim = qgate.shape[0], nq.shape[0]
@@ -1000,23 +1171,75 @@ def _dcp_ops():
         )
 
     @step.register_fake
-    def step_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
-                  starts, context, ring_ids, main_table, compressed_table, dcp_rank,
-                  compress_ratio, token_topk, norm_eps, rotary_dim, dcp_size=2, k_scale=1.0,
-                  v_scale=1.0, compressed_slot=0, main_slot=-1, max_query_len=1):
+    def step_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
         return partial_shapes(qgate, nq, positions, pool, compress_ratio, token_topk)
 
     select = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_token_select_dcp", pooled_qsa_token_select_dcp_step,
+        "qwen4_exp::pooled_qsa_token_select_dcp",
+        pooled_qsa_token_select_dcp_step,
         donate_argnums=(10,),
     )
 
     @select.register_fake
-    def select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
-                    starts, context, ring_ids, main_table, compressed_table, shard_index,
-                    dcp_rank, compress_ratio, token_topk, norm_eps, rotary_dim, shard_size,
-                    dcp_size=2, k_scale=1.0, v_scale=1.0, compressed_slot=0, main_slot=-1,
-                    max_query_len=1):
+    def select_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        shard_size,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
         tokens, head_dim = qgate.shape[0], nq.shape[0]
         heads = qgate.shape[1] // (2 * head_dim)
         return (
@@ -1032,20 +1255,41 @@ def _dcp_ops():
         )
 
     attend = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_shard_attend_dcp", pooled_qsa_shard_attend_dcp_step,
+        "qwen4_exp::pooled_qsa_shard_attend_dcp",
+        pooled_qsa_shard_attend_dcp_step,
         donate_argnums=(7,),
     )
 
     @attend.register_fake
-    def attend_fake(q, gate, lengths, req, starts, main_table, context, pool, gathered,
-                    dcp_rank, kv_heads, compress_ratio, token_topk, dcp_size=2, k_scale=1.0,
-                    v_scale=1.0, main_slot=-1, max_query_len=1, merged=False):
+    def attend_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        gathered,
+        dcp_rank,
+        kv_heads,
+        compress_ratio,
+        token_topk,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+        merged=False,
+    ):
         tokens = q.shape[0]
         return (
             torch.empty_like(pool),
             q.new_empty((tokens, q.shape[1], q.shape[2]), dtype=torch.float32),
             q.new_empty((tokens, q.shape[1]), dtype=torch.float32),
-            lengths.new_empty((tokens, token_topk + compress_ratio - 1), dtype=torch.int32),
+            lengths.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
         )
 
     combine = pallas.jax_op("qwen4_exp::qsa_dcp_combine", dcp_combine_step)
@@ -1053,14 +1297,18 @@ def _dcp_ops():
     @combine.register_fake
     def combine_fake(out_pair, lse_pair, gate, rank):
         # ``gate`` may be the whole q/gate row (VLLM_TPU_QSA_DCP_GATE_IN_COMBINE).
-        return gate.new_empty((*gate.shape[:-1], out_pair.shape[-1]), dtype=torch.bfloat16)
+        return gate.new_empty(
+            (*gate.shape[:-1], out_pair.shape[-1]), dtype=torch.bfloat16
+        )
 
     if envs.VLLM_TPU_QSA_DCP_HEAD_EXCHANGE:
         own = pallas.jax_op("qwen4_exp::qsa_dcp_combine_own", dcp_combine_own_step)
 
         @own.register_fake
         def own_fake(out_pair, lse_pair, gate):
-            return gate.new_empty((*gate.shape[:-1], out_pair.shape[-1]), dtype=torch.bfloat16)
+            return gate.new_empty(
+                (*gate.shape[:-1], out_pair.shape[-1]), dtype=torch.bfloat16
+            )
 
         # _dcp_finish exchanges heads instead of gathering every partial.
         combine = (combine, own)
@@ -1083,13 +1331,15 @@ def _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine):
         # pair), half the bytes of gathering all of them; same values.
         size = out.shape[1] // heads
         out_mine = _all_to_all(
-            out.reshape(tokens, size, heads, head_dim).transpose(0, 1).reshape(
-                size * tokens, heads, head_dim
-            ),
+            out.reshape(tokens, size, heads, head_dim)
+            .transpose(0, 1)
+            .reshape(size * tokens, heads, head_dim),
             pair_group,
         ).reshape(size, tokens, heads, head_dim)
         lse_mine = _all_to_all(
-            lse.reshape(tokens, size, heads).transpose(0, 1).reshape(size * tokens, heads),
+            lse.reshape(tokens, size, heads)
+            .transpose(0, 1)
+            .reshape(size * tokens, heads),
             pair_group,
         ).reshape(size, tokens, heads)
         return combine[1](out_mine, lse_mine, gate).reshape(tokens, heads * head_dim)
@@ -1114,10 +1364,11 @@ def build_pooled_qsa_dcp_op(pair_group, size: int):
         args[0] = pair_group.all_gather(qgate.contiguous(), dim=-1)
         updated, out, lse, blocks = step(*args, dcp_rank, dcp_size=size, **kwargs)
         args[10].copy_(updated)
-        return _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine), blocks
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+        ), blocks
 
     return run
-
 
 
 @functools.cache
@@ -1147,40 +1398,131 @@ def _dcp_draft_ops():
     )
 
     @rows_op.register_fake
-    def rows_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
-                  starts, context, ring_ids, main_table, compressed_table, rows, dcp_rank,
-                  compress_ratio, token_topk, norm_eps, rotary_dim, dcp_size=2, k_scale=1.0,
-                  v_scale=1.0, compressed_slot=0, main_slot=-1, max_query_len=1):
-        return shapes(qgate, nq, positions, pool, rows.shape[0], compress_ratio, token_topk)
+    def rows_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        rows,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        return shapes(
+            qgate, nq, positions, pool, rows.shape[0], compress_ratio, token_topk
+        )
 
     shared_op = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_shared_dcp", pooled_qsa_shared_dcp_step, donate_argnums=(10,)
+        "qwen4_exp::pooled_qsa_shared_dcp",
+        pooled_qsa_shared_dcp_step,
+        donate_argnums=(10,),
     )
 
     @shared_op.register_fake
-    def shared_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
-                    starts, context, ring_ids, main_table, compressed_table, shared, dcp_rank,
-                    compress_ratio, token_topk, norm_eps, rotary_dim, dcp_size=2, k_scale=1.0,
-                    v_scale=1.0, compressed_slot=0, main_slot=-1, max_query_len=1, compressed_dcp=False):
-        return shapes(qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk)
+    def shared_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shared,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+        compressed_dcp=False,
+    ):
+        return shapes(
+            qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk
+        )
 
     shared_rows_op = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_shared_rows_dcp", pooled_qsa_shared_rows_dcp_step,
+        "qwen4_exp::pooled_qsa_shared_rows_dcp",
+        pooled_qsa_shared_rows_dcp_step,
         donate_argnums=(10,),
     )
 
     @shared_rows_op.register_fake
-    def shared_rows_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig,
-                         pool, starts, context, ring_ids, main_table, compressed_table, rows,
-                         shared, dcp_rank, compress_ratio, token_topk, norm_eps, rotary_dim,
-                         dcp_size=2, k_scale=1.0, v_scale=1.0, compressed_slot=0,
-                         main_slot=-1, max_query_len=1, compressed_dcp=False):
-        return shapes(qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk)
+    def shared_rows_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        rows,
+        shared,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+        compressed_dcp=False,
+    ):
+        return shapes(
+            qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk
+        )
 
     return rows_op, shared_op, shared_rows_op
 
 
-def build_pooled_qsa_draft_dcp_op(pair_group, size: int, *, shared: bool, with_rows: bool):
+def build_pooled_qsa_draft_dcp_op(
+    pair_group, size: int, *, shared: bool, with_rows: bool
+):
     """The MTP draft's ops under VLLM_TPU_QSA_MTP_KV_DCP, as
     ``build_pooled_qsa_rows_op`` (``with_rows``, not ``shared``) or
     ``build_pooled_qsa_shared_op(with_rows)`` (``shared``), with the main KV
@@ -1204,7 +1546,9 @@ def build_pooled_qsa_draft_dcp_op(pair_group, size: int, *, shared: bool, with_r
         args[10].copy_(updated)
         # The combine gates each attended row with its token's gate.
         gate_rows = qgate[args[16].clamp_min(0)] if with_rows else qgate
-        return _dcp_finish(out, lse, gate_rows, head_dim, dcp_rank, pair_group, combine), blocks
+        return _dcp_finish(
+            out, lse, gate_rows, head_dim, dcp_rank, pair_group, combine
+        ), blocks
 
     return run
 
@@ -1220,15 +1564,41 @@ def _compressed_dcp_ops():
     )
 
     select = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_compressed_dcp_select", pooled_qsa_compressed_dcp_select_step,
+        "qwen4_exp::pooled_qsa_compressed_dcp_select",
+        pooled_qsa_compressed_dcp_select_step,
         donate_argnums=(10,),
     )
 
     @select.register_fake
-    def select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
-                    starts, context, ring_ids, main_table, compressed_table, dcp_rank,
-                    compress_ratio, token_topk, norm_eps, rotary_dim, dcp_size=2, k_scale=1.0,
-                    v_scale=1.0, compressed_slot=0, main_slot=-1, max_query_len=1):
+    def select_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
         (tokens, width), head_dim = _qgate_dims(qgate), nq.shape[0]
         heads = width // (2 * head_dim)
         k = token_topk // compress_ratio
@@ -1244,20 +1614,41 @@ def _compressed_dcp_ops():
         )
 
     attend = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_compressed_dcp_attend", pooled_qsa_compressed_dcp_attend_step,
+        "qwen4_exp::pooled_qsa_compressed_dcp_attend",
+        pooled_qsa_compressed_dcp_attend_step,
         donate_argnums=(7,),
     )
 
     @attend.register_fake
-    def attend_fake(q, gate, lengths, req, starts, main_table, context, pool, vals_pair,
-                    pos_pair, dcp_rank, kv_heads, compress_ratio, token_topk, dcp_size=2,
-                    k_scale=1.0, v_scale=1.0, main_slot=-1, max_query_len=1):
+    def attend_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        vals_pair,
+        pos_pair,
+        dcp_rank,
+        kv_heads,
+        compress_ratio,
+        token_topk,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
         tokens = q.shape[0]
         return (
             torch.empty_like(pool),
             q.new_empty((tokens, q.shape[1], q.shape[2]), dtype=torch.float32),
             q.new_empty((tokens, q.shape[1]), dtype=torch.float32),
-            lengths.new_empty((tokens, token_topk + compress_ratio - 1), dtype=torch.int32),
+            lengths.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
         )
 
     token_select = pallas.jax_op(
@@ -1267,14 +1658,60 @@ def _compressed_dcp_ops():
     )
 
     @token_select.register_fake
-    def token_select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig,
-                          pool, starts, context, ring_ids, main_table, compressed_table,
-                          shard_index, dcp_rank, compress_ratio, token_topk, norm_eps,
-                          rotary_dim, shard_size, dcp_size=2, k_scale=1.0, v_scale=1.0,
-                          compressed_slot=0, main_slot=-1, max_query_len=1):
-        out = select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig,
-                          pool, starts, context, ring_ids, main_table, compressed_table,
-                          dcp_rank, compress_ratio, token_topk, norm_eps, rotary_dim)
+    def token_select_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        shard_size,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        out = select_fake(
+            qgate,
+            key,
+            value,
+            index_qk,
+            nq,
+            nk,
+            niq,
+            nik,
+            positions,
+            trig,
+            pool,
+            starts,
+            context,
+            ring_ids,
+            main_table,
+            compressed_table,
+            dcp_rank,
+            compress_ratio,
+            token_topk,
+            norm_eps,
+            rotary_dim,
+        )
         rows = _qgate_dims(qgate)[0] // shard_size
         return (*out[:6], out[6][:rows], out[7][:rows])
 
@@ -1291,7 +1728,8 @@ def _shard_merge_ops():
     )
 
     merge = pallas.jax_op(
-        "qwen4_exp::pooled_qsa_compressed_dcp_merge", pooled_qsa_compressed_dcp_merge_step
+        "qwen4_exp::pooled_qsa_compressed_dcp_merge",
+        pooled_qsa_compressed_dcp_merge_step,
     )
 
     @merge.register_fake
@@ -1305,15 +1743,34 @@ def _shard_merge_ops():
     )
 
     @attend_blocks.register_fake
-    def attend_blocks_fake(q, gate, lengths, req, starts, main_table, context, pool, blocks,
-                           dcp_rank, kv_heads, compress_ratio, token_topk, dcp_size=2,
-                           k_scale=1.0, v_scale=1.0, main_slot=-1, max_query_len=1):
+    def attend_blocks_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        blocks,
+        dcp_rank,
+        kv_heads,
+        compress_ratio,
+        token_topk,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
         tokens = q.shape[0]
         return (
             torch.empty_like(pool),
             q.new_empty((tokens, q.shape[1], q.shape[2]), dtype=torch.float32),
             q.new_empty((tokens, q.shape[1]), dtype=torch.float32),
-            lengths.new_empty((tokens, token_topk + compress_ratio - 1), dtype=torch.int32),
+            lengths.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
         )
 
     return merge, attend_blocks
@@ -1353,7 +1810,11 @@ def _gathered_lists(vals, pos, group, size, tokens):
         g = g.reshape(-1, size, *x.shape).permute(1, 0, 2, 3)
         return g.reshape(size, -1, k)[:, :tokens]
 
-    if envs.VLLM_TPU_QSA_DCP_PACK_LISTS and vals.dtype == torch.float32 and pos.dtype == torch.int32:
+    if (
+        envs.VLLM_TPU_QSA_DCP_PACK_LISTS
+        and vals.dtype == torch.float32
+        and pos.dtype == torch.int32
+    ):
         # One all-gather for both lists: the f32 values ride as their int32 bits.
         both = torch.stack([vals.view(torch.int32), pos], dim=-2)  # [rows, 2, k]
         g = group.all_gather(both.unsqueeze(0).contiguous(), dim=0)
@@ -1379,25 +1840,44 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
             args[index] = args[index].to(torch.int32)
         qgate = args[0]
         head_dim = args[4].shape[0]
-        args[0] = _pair_qgate(qgate, head_dim, pair_group, pair_major=True, q_gather=False)
+        args[0] = _pair_qgate(
+            qgate, head_dim, pair_group, pair_major=True, q_gather=False
+        )
         pool = args[10]
         updated, q, gate, lengths, req, starts, vals, pos = select(
             *args, dcp_rank, dcp_size=size, **kwargs
         )
         pool.copy_(updated)
-        vals_pair, pos_pair = _gathered_lists(vals, pos, pair_group, size, qgate.shape[0])
+        vals_pair, pos_pair = _gathered_lists(
+            vals, pos, pair_group, size, qgate.shape[0]
+        )
         attend_kwargs = {
             name: kwargs[name]
             for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
             if name in kwargs
         }
         updated, out, lse, selected = attend(
-            q, gate, lengths, req, starts, args[14], args[12], pool, vals_pair, pos_pair,
-            dcp_rank, kv_heads=kv_heads, compress_ratio=kwargs["compress_ratio"],
-            token_topk=kwargs["token_topk"], dcp_size=size, **attend_kwargs,
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            vals_pair,
+            pos_pair,
+            dcp_rank,
+            kv_heads=kv_heads,
+            compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"],
+            dcp_size=size,
+            **attend_kwargs,
         )
         pool.copy_(updated)
-        return _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine), selected
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+        ), selected
 
     return run
 
@@ -1459,8 +1939,12 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
         args[0] = _pair_qgate(qgate, head_dim, pair_group, pair_major=True)
         pool = args[10]
         updated, q, gate, lengths, req, starts, vals, pos = token_select(
-            *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
-            shard_size=world // size, dcp_size=size, **kwargs,
+            *args,
+            torch.div(shard_index, size, rounding_mode="floor"),
+            dcp_rank,
+            shard_size=world // size,
+            dcp_size=size,
+            **kwargs,
         )
         pool.copy_(updated)
         attend_kwargs = {
@@ -1470,26 +1954,60 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
         }
         if merge is not None:
             blocks = _shard_merged_blocks(
-                merge, vals, pos, dcp_rank, tp_group, pair_group, size, tokens,
+                merge,
+                vals,
+                pos,
+                dcp_rank,
+                tp_group,
+                pair_group,
+                size,
+                tokens,
                 kwargs["token_topk"] // kwargs["compress_ratio"],
             )
             updated, out, lse, selected = attend_blocks(
-                q, gate, lengths, req, starts, args[14], args[12], pool, blocks,
-                dcp_rank, kv_heads=kv_heads, compress_ratio=kwargs["compress_ratio"],
-                token_topk=kwargs["token_topk"], dcp_size=size, **attend_kwargs,
+                q,
+                gate,
+                lengths,
+                req,
+                starts,
+                args[14],
+                args[12],
+                pool,
+                blocks,
+                dcp_rank,
+                kv_heads=kv_heads,
+                compress_ratio=kwargs["compress_ratio"],
+                token_topk=kwargs["token_topk"],
+                dcp_size=size,
+                **attend_kwargs,
             )
         else:
             vals_pair, pos_pair = _gathered_lists(vals, pos, tp_group, size, tokens)
             updated, out, lse, selected = attend(
-                q, gate, lengths, req, starts, args[14], args[12], pool, vals_pair,
-                pos_pair, dcp_rank, kv_heads=kv_heads,
-                compress_ratio=kwargs["compress_ratio"], token_topk=kwargs["token_topk"],
-                dcp_size=size, **attend_kwargs,
+                q,
+                gate,
+                lengths,
+                req,
+                starts,
+                args[14],
+                args[12],
+                pool,
+                vals_pair,
+                pos_pair,
+                dcp_rank,
+                kv_heads=kv_heads,
+                compress_ratio=kwargs["compress_ratio"],
+                token_topk=kwargs["token_topk"],
+                dcp_size=size,
+                **attend_kwargs,
             )
         pool.copy_(updated)
-        return _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine), selected
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+        ), selected
 
     return run
+
 
 def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
     """``build_pooled_qsa_token_shard_op`` with the DCP main-KV split."""
@@ -1533,6 +2051,8 @@ def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
             **attend_kwargs,
         )
         pool.copy_(updated)
-        return _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine), selected
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+        ), selected
 
     return run
