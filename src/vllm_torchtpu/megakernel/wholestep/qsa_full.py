@@ -40,7 +40,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..blocks.qsa_attn.block import SLOTS, TILE, attend_row
+from ..blocks.qsa_attn.block import MICRO, SLOTS, TILE, attend_row
 from ..exec_spec import ExecSpec
 from ..ops import BF16, F32, FP8, I32, rmsnorm, rnd
 from ..spec import Block, ExtraInput, ScratchReq, SmallField, StateDecl, WeightDecl
@@ -82,12 +82,15 @@ class QSAFullBlock(Block):
         slots: int = SLOTS,
         rot: int = 64,
         fp8_weights: bool = False,
+        plane_major_kv: bool = False,
     ) -> None:
         """`fp8_weights` (`VLLM_TPU_MK_DENSE_FP8`): the dense projections stream as FP8
         E4M3 with per-output-column scales (`<weight>_s` smalls), applied to the f32
-        matmul output."""
+        matmul output. `plane_major_kv` (`VLLM_TPU_QSA_TP8`): main-KV pages store K and
+        V in separate 4-token-group planes instead of token-interleaved rows."""
         self.budget, self.slots, self.rot = budget, slots, rot
         self.fp8_weights = bool(fp8_weights)
+        self.plane_major_kv = bool(plane_major_kv)
 
     @property
     def wdt(self) -> Any:
@@ -156,8 +159,9 @@ class QSAFullBlock(Block):
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         nh, f8 = self.nh(g, ex), jnp.float8_e4m3fn
+        ring_rows = 2 * (TILE // MICRO) if self.plane_major_kv else TILE
         return [
-            ScratchReq("qf_ring", pltpu.VMEM((self.slots, TILE, 1, 4, 256), f8)),
+            ScratchReq("qf_ring", pltpu.VMEM((self.slots, ring_rows, 1, 4, 256), f8)),
             ScratchReq("qf_ring_sem", pltpu.SemaphoreType.DMA((self.slots,))),
             # F32 (BF16-valued): rows are written by static single-row stores, which a
             # packed
@@ -240,6 +244,7 @@ class QSAFullBlock(Block):
                 scale_v=ctx.extra[SCALES][1],
                 sm_scale=g.HD**-0.5,
                 interpret=ex.interpret,
+                plane_major=self.plane_major_kv,
             )
             return (
                 *(jnp.where(rows == r, out[h : h + 1], o) for h, o in enumerate(outs)),

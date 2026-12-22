@@ -52,13 +52,28 @@ TILE = 256  # tokens per ring slot
 SLOTS = 8  # ring slots: SLOTS - 1 tiles in flight ahead of the one being read
 
 
-def _unpack_kv(slot_ref: Any, off: Any, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """FP8 K / V `[TILE, 256]` of head pair `off` from a `[TILE, 1, 4, 256]` slot.
+def _unpack_kv(
+    slot_ref: Any, off: Any, interpret: bool, *, plane_major: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """FP8 K / V `[TILE, 256]` of head pair `off` from a `[TILE, 1, 4, 256]` slot
+    (or, when `plane_major=True`, K and V planes stacked in a `[2 * groups, 1, 4, 256]`
+    slot where each `[4, 256]` row holds 4 consecutive tokens of one component).
 
     Four pack rows form one 32-bit word per lane, row `c` in byte `c`; K and V of
     pair `off` are bytes `2 * off` and `2 * off + 1`.
     """
     n, lanes = slot_ref.shape[0], slot_ref.shape[-1]
+    if plane_major:
+        groups = n // 2
+        if groups == 1:
+            return (
+                slot_ref[0].reshape(MICRO, lanes),
+                slot_ref[1].reshape(MICRO, lanes),
+            )
+        return (
+            slot_ref[pl.ds(0, groups)].reshape(groups * MICRO, lanes),
+            slot_ref[pl.ds(groups, groups)].reshape(groups * MICRO, lanes),
+        )
     if interpret:
         raw = slot_ref[...]
         words = pltpu.bitcast(raw.reshape(-1, lanes), jnp.uint32)
@@ -102,6 +117,7 @@ def attend_row(
     rows_per_req: int = 1,
     table_row_base: Any = 0,
     recent: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+    plane_major: bool = False,
 ) -> tuple[jax.Array, Any, Any]:
     """Gated sparse attention of row `r`: `([nh, 256]` F32, next `g0`, next `pre`).
 
@@ -160,19 +176,31 @@ def attend_row(
         to the last one; tokens past the row's length are masked below.
         """
         out = []
-        for j in range(TILE // MICRO):
-            v = pages[row, jnp.minimum(t * (TILE // MICRO) + j, ncols - 1)]
+        groups = TILE // MICRO
+        for j in range(groups):
+            v = pages[row, jnp.minimum(t * groups + j, ncols - 1)]
             if table is not None:
                 v = table[
                     table_row_base + row // rows_per_req, v >> shift
                 ] * per_page + (v & (per_page - 1))
-            out.append(
-                pltpu.make_async_copy(
-                    pool.at[v >> shift, pl.ds((v & (per_page - 1)) * MICRO, MICRO)],
-                    ring.at[s, pl.ds(j * MICRO, MICRO)],
-                    sems.at[s],
+            if plane_major:
+                page, g = v >> shift, v & (per_page - 1)
+                for side in range(2):
+                    out.append(
+                        pltpu.make_async_copy(
+                            pool.at[page, pl.ds((2 * off + side) * per_page + g, 1)],
+                            ring.at[s, pl.ds(side * groups + j, 1)],
+                            sems.at[s],
+                        )
+                    )
+            else:
+                out.append(
+                    pltpu.make_async_copy(
+                        pool.at[v >> shift, pl.ds((v & (per_page - 1)) * MICRO, MICRO)],
+                        ring.at[s, pl.ds(j * MICRO, MICRO)],
+                        sems.at[s],
+                    )
                 )
-            )
         return out
 
     def start(row: Any, t: Any, s: Any) -> None:
@@ -223,7 +251,7 @@ def attend_row(
         if ablate == "unpack":
             k8 = v8 = jnp.zeros((TILE, dim), BF16)
         else:
-            k8, v8 = _unpack_kv(ring.at[s], off, interpret)
+            k8, v8 = _unpack_kv(ring.at[s], off, interpret, plane_major=plane_major)
         tok = t * TILE + jax.lax.broadcasted_iota(I32, (1, TILE), 1)
         valid = tok < length
         key = (

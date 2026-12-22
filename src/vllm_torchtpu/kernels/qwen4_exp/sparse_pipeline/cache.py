@@ -31,26 +31,15 @@ def key_component(main_slot):
     return 2 * max(main_slot, 0)
 
 
-def write_tokens(
-    pool, key, value, pages, logical, main_slot, k_scale, v_scale, *, requests
+def _prepare_token_writes(
+    pool_len, size, groups_cap, key, value, pages, logical, comp, k_scale, v_scale
 ):
-    """Write each touched group once, reading only partial groups for merge.
-
-    The page manager supplies disjoint writable ranges. A request may touch
-    three extra lanes at either end. Padding never acquires a destination.
-    """
-    size = page_size(pool)
     n = len(key)
-    if n == 0:
-        return pool
-    valid = (pages >= 0) & (pages < len(pool))
-    groups = min(n, (n + 6 * requests) // 4)
-    tile = min(128, groups)
-    padded = pl.cdiv(groups, tile) * tile
+    valid = (pages >= 0) & (pages < pool_len)
     pos = logical % size
-    addr = pages * size + key_component(main_slot) * (size // 4) + pos // 4
+    addr = pages * size + comp * (size // 4) + pos // 4
     first = valid & jnp.concatenate((jnp.ones(1, bool), addr[1:] != addr[:-1]))
-    (indices,) = jnp.nonzero(first, size=padded, fill_value=n)
+    (indices,) = jnp.nonzero(first, size=groups_cap, fill_value=n)
     head = jnp.minimum(indices, n - 1)
     base = jnp.where(indices < n, addr[head], -1)
     src = head[:, None] - pos[head, None] % 4 + jnp.arange(4)
@@ -65,6 +54,11 @@ def write_tokens(
         ],
         axis=1,
     )
+    return base, bits, values
+
+
+def _grouped_main_write(pool, base, bits, values, *, size: int, tile: int):
+    padded = len(base)
     view = pool.reshape(-1, 4, 256)
 
     def kernel(targets, masks, data, _old, out, buf, sem):
@@ -128,3 +122,77 @@ def write_tokens(
         name="tp8_grouped_main_write",
     )(base, bits, values, view)
     return updated.reshape(pool.shape)
+
+
+def write_tokens(
+    pool, key, value, pages, logical, main_slot, k_scale, v_scale, *, requests
+):
+    """Write each touched group once, reading only partial groups for merge.
+
+    The page manager supplies disjoint writable ranges. A request may touch
+    three extra lanes at either end. Padding never acquires a destination.
+    """
+    size = page_size(pool)
+    n = len(key)
+    if n == 0:
+        return pool
+    groups = min(n, (n + 6 * requests) // 4)
+    tile = min(128, groups)
+    padded = pl.cdiv(groups, tile) * tile
+    base, bits, values = _prepare_token_writes(
+        len(pool),
+        size,
+        padded,
+        key,
+        value,
+        pages,
+        logical,
+        key_component(main_slot),
+        k_scale,
+        v_scale,
+    )
+    return _grouped_main_write(pool, base, bits, values, size=size, tile=tile)
+
+
+def write_tokens_stacked(
+    pool,
+    keys,
+    values,
+    pages,
+    logical,
+    main_slots,
+    k_scales,
+    v_scales,
+    *,
+    requests,
+):
+    """Write all QSA layers' plane-major main-KV groups in one Pallas call.
+
+    Different layer groups own disjoint physical pages and paired layers within a
+    group own disjoint component planes (`comp in {0, 2}`), so all layers' group
+    descriptors are prepared with `jax.vmap` and merged in a single kernel call.
+    """
+    size = page_size(pool)
+    num_layers = len(keys)
+    if num_layers == 0 or keys.shape[1] == 0:
+        return pool
+    n = keys.shape[1]
+    comps = jnp.asarray([key_component(int(s)) for s in main_slots], jnp.int32)
+    per_layer = min(n, (n + 6 * requests) // 4)
+    base, bits, vals = jax.vmap(
+        lambda k, v, p, c, ks, vs: _prepare_token_writes(
+            len(pool), size, per_layer, k, v, p, logical, c, ks, vs
+        )
+    )(keys, values, pages, comps, k_scales, v_scales)
+    total = num_layers * per_layer
+    tile = min(128, total)
+    padded = pl.cdiv(total, tile) * tile
+    base = base.reshape(total)
+    bits = bits.reshape(total)
+    vals = vals.reshape(total, 2, 4, 256)
+    extra = padded - total
+    if extra > 0:
+        base = jnp.pad(base, (0, extra), constant_values=-1)
+        bits = jnp.pad(bits, (0, extra), constant_values=0)
+        vals = jnp.pad(vals, ((0, extra), (0, 0), (0, 0), (0, 0)))
+    return _grouped_main_write(pool, base, bits, vals, size=size, tile=tile)

@@ -43,6 +43,7 @@ from .weight_collector import pack_expert_views_layer
 def kn(proj: Any, k: int, n: int) -> torch.Tensor:
     """`[k, n]` BF16 view of a linear weight stored `[k, n]` (flipped) or `[n, k]`."""
     w = proj.weight.data if hasattr(proj, "weight") else proj.data
+    scale = getattr(proj, "weight_scale", None)
     flipped = getattr(proj, WEIGHT_FLIPPED_ATTR, None)
     if tuple(w.shape) == (k, n) and (flipped is not False or k != n):
         out = w
@@ -52,6 +53,9 @@ def kn(proj: Any, k: int, n: int) -> torch.Tensor:
         raise ValueError(
             f"weight shape {tuple(w.shape)} is neither ({k},{n}) nor ({n},{k})"
         )
+    if scale is not None:
+        s = scale.data if hasattr(scale, "data") else scale
+        out = (out.float() * s.float().unsqueeze(0)).to(torch.bfloat16)
     assert out.dtype == torch.bfloat16, out.dtype
     return out
 

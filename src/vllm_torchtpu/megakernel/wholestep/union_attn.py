@@ -179,11 +179,12 @@ def compact_union_chunk(code: jax.Array, tot: jax.Array, row_of, KU: int, consts
 
 def physical_ids(
     ids: jax.Array, tab: Any, per_page: int, dcp: int = 1, n_tab: Any = None,
-    table_bytes: int | None = None,
+    table_bytes: int | None = None, plane_major: bool = False,
 ) -> jax.Array:
-    """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`: what
-    `attend_request` computes per copy (`tab[v >> shift] * per_page + (v & (per_page - 1))`), as
-    one vector pass against the request's page-table row `tab [1, pps]` (exact int32), so each
+    """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`:
+    what `attend_request` computes per copy (`tab[v >> shift] * per_page + g`, or
+    `tab[v >> shift] * (4 * per_page) + g` when `plane_major=True`), as one vector
+    pass against the request's page-table row `tab [1, pps]` (exact int32), so each
     copy issues from a single SMEM load (RPAd's precomputed page ids).
     `dcp` = 2: a table column covers `2 * per_page` groups (main-KV DCP; the row is unchanged).
     `n_tab` (traced): `tab` is a VMEM ref and only its first `n_tab` 128-lane chunks hold the
@@ -194,6 +195,7 @@ def physical_ids(
     """
     shift = per_page.bit_length() - 1
     cshift = shift + dcp.bit_length() - 1
+    stride = 4 * per_page if plane_major else per_page
     if n_tab is not None:
         assert table_bytes is not None and 1 <= table_bytes <= 4, table_bytes
         cols = ids >> cshift
@@ -209,11 +211,11 @@ def physical_ids(
 
         acc = jax.lax.fori_loop(0, n_tab, chunk, jnp.zeros((8, 128), F32)).astype(I32)
         page = sum(acc[k : k + 1] << (8 * k) for k in range(table_bytes))
-        return page * per_page + (ids & (per_page - 1))
+        return page * stride + (ids & (per_page - 1))
     col = jnp.transpose(jnp.broadcast_to(ids, (128, 128)))[:, 0:1]
     lane = jax.lax.broadcasted_iota(I32, (1, tab.shape[1]), 1)
     page = jnp.sum(jnp.where((col >> cshift) == lane, tab, 0), axis=1, keepdims=True)
-    phys = page * per_page + (col & (per_page - 1))
+    phys = page * stride + (col & (per_page - 1))
     return jnp.transpose(jnp.broadcast_to(phys, (128, 128)))[0:1, :]
 
 
@@ -267,6 +269,7 @@ def attend_request(
     ids_row: Any = 0,
     stream: Any = None,
     split: Any = None,
+    plane_major: bool = False,
 ) -> list[Any]:
     """Gated sparse attention of one request's `T` rows over their union: `T` `[nh, 256]` F32.
 
@@ -305,10 +308,15 @@ def attend_request(
     cshift = shift + dcp.bit_length() - 1
     length = n_union * MICRO
     t0, ntiles = split_tiles(n_union, *split) if split is not None else (0, union_tiles(n_union))
-    # `phys` on TPU: the pool as rows of micro-pages, so a copy's source address is one id
-    # times the row stride (CPU interpret cannot index a reshaped ref: per-page indexing there).
+    # `phys` on TPU: the pool as rows of micro-pages (or single group-component rows
+    # when `plane_major=True`), so a copy's source address is one id times the stride
+    # (CPU interpret cannot index a reshaped ref: per-page indexing there).
     micro_pages = (
-        pool.reshape(pool.shape[0] * per_page, MICRO, *pool.shape[2:])
+        pool.reshape(
+            pool.shape[0] * (pool.shape[1] if plane_major else per_page),
+            1 if plane_major else MICRO,
+            *pool.shape[2:],
+        )
         if phys and not interpret
         else None
     )
@@ -318,6 +326,34 @@ def attend_request(
         base = t * GROUPS_PER_TILE
         row = ids_row if row is None else row
         trow = table_row if trow is None else trow
+        if plane_major:
+            for j in range(GROUPS_PER_TILE):
+                if micro_pages is not None:
+                    id_pm = ids[row, base + j]
+                    for side in range(2):
+                        out.append(
+                            pltpu.make_async_copy(
+                                micro_pages.at[id_pm + (2 * off + side) * per_page],
+                                ring.at[s, pl.ds(side * GROUPS_PER_TILE + j, 1)],
+                                sems.at[s],
+                            )
+                        )
+                    continue
+                if phys:
+                    v = ids[row, base + j]
+                    page, g = v >> (shift + 2), v & (per_page - 1)
+                else:
+                    v = ids[row, jnp.minimum(base + j, ncols - 1)]
+                    page, g = table[trow, v >> cshift], v & (per_page - 1)
+                for side in range(2):
+                    out.append(
+                        pltpu.make_async_copy(
+                            pool.at[page, pl.ds((2 * off + side) * per_page + g, 1)],
+                            ring.at[s, pl.ds(side * GROUPS_PER_TILE + j, 1)],
+                            sems.at[s],
+                        )
+                    )
+            return out
         for j in range(GROUPS_PER_TILE):
             if micro_pages is not None:  # same address as `pool.at[v >> shift, ...]`
                 out.append(
@@ -423,7 +459,7 @@ def attend_request(
             jnp.dot(win, expand[1], preferred_element_type=F32),
         ).astype(I32)
         tok = t * TILE + jax.lax.broadcasted_iota(I32, (1, TILE), 1)
-        k8, v8 = _unpack_kv(ring.at[s], off, interpret)
+        k8, v8 = _unpack_kv(ring.at[s], off, interpret, plane_major=plane_major)
         key = k8.astype(F32) * scale_k
         tok_col = t * TILE + jax.lax.broadcasted_iota(I32, (TILE, 1), 0)
         value = v8.astype(F32)

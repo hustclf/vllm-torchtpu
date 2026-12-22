@@ -101,6 +101,7 @@ def wholestep_qsa_writes(
     trig_rows: Any = None,
     uniform_rows: int = 0,
     step_pages: Any = None,
+    token_packed_main: bool = False,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -157,18 +158,22 @@ def wholestep_qsa_writes(
         for o, (_, m, c) in enumerate(tables)
     ]
     if batched and not envs.VLLM_TPU_QSA_FUSED_KV_WRITE:
-        if _stacked_ok(pool, layers, len(positions)):
+        if _stacked_ok(
+            pool, layers, len(positions), token_packed_main=token_packed_main
+        ):
             return _stacked_writes(
                 pool, rows, norms, tables, layers, positions, trig, starts, context,
                 compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
                 dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
                 trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
                 uniform_rows=uniform_rows, step_pages=step_pages,
+                token_packed_main=token_packed_main,
             )
         return _batched_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
             compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim, dcp=dcp,
             compressed_dcp=compressed_dcp, ring_tags=ring_tags,
+            token_packed_main=token_packed_main,
         )
     for (key, value, index_k), (nk, nik), (ring, main, comp), lay in zip(
         rows, norms, tables, layers, strict=True
@@ -197,13 +202,14 @@ def wholestep_qsa_writes(
             max_query_len=max_query_len,
             dcp=dcp,
             compressed_dcp=compressed_dcp,
+            token_packed_main=token_packed_main,
         )
     return pool
 
 
 def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
                     compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None):
+                    ring_tags=None, token_packed_main=False):
     """`qsa_cache_writes`' unfused sequence for all layers at once.
 
     Each layer's main K/V and compressed keys still go through their own writer (paired
@@ -230,9 +236,26 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     for (key, value, _), (nk, _), (_, main, _), lay in zip(rows, norms, tables, layers, strict=True):
         k, v = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
         page = jnp.where(main_valid, main[req, logical // span], len(pool))
-        packed = pack_rows(k, v, fp8=fp8, k_scale=lay.k_scale, v_scale=lay.v_scale)
-        slot_kw = {"slot": lay.main_slot} if lay.main_slot >= 0 else {}
-        pool = write_main_cache(pool, packed, page, logical, main_valid, **slot_kw)
+        if token_packed_main:
+            from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.cache import (
+                write_tokens,
+            )
+
+            pool = write_tokens(
+                pool,
+                k,
+                v,
+                page,
+                logical,
+                lay.main_slot,
+                lay.k_scale,
+                lay.v_scale,
+                requests=nreq,
+            )
+        else:
+            packed = pack_rows(k, v, fp8=fp8, k_scale=lay.k_scale, v_scale=lay.v_scale)
+            slot_kw = {"slot": lay.main_slot} if lay.main_slot >= 0 else {}
+            pool = write_main_cache(pool, packed, page, logical, main_valid, **slot_kw)
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = jnp.concatenate([t[0] for t in tables])
@@ -344,13 +367,17 @@ def _row_writes(rows, page, offsets):
     )
 
 
-def _stacked_ok(pool, layers, count: int) -> bool:
+def _stacked_ok(pool, layers, count: int, *, token_packed_main: bool = False) -> bool:
     """`_stacked_writes` gives the stock bytes for this step (else `_batched_writes`)."""
-    if not envs.VLLM_TPU_MK_STACKED_QSA_WRITES or count % 128 == 0:
+    if not envs.VLLM_TPU_MK_STACKED_QSA_WRITES:
+        return False
+    if not token_packed_main and count % 128 == 0:
         return False  # 128-token tiles: the stock writers take their tiled kernels
     if (envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE
             and count >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS):
         return False
+    if token_packed_main:
+        return pool.dtype == jnp.float8_e4m3fn and pool.shape[2:] == (1, 4, 256)
     paired = [lay.main_slot >= 0 for lay in layers]
     if any(paired):
         # Paired rows are merged per main group; every layer must name its group.
@@ -362,7 +389,8 @@ def _stacked_ok(pool, layers, count: int) -> bool:
 
 def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
                     compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None, trig_rows=None, uniform_rows=0, step_pages=None):
+                    ring_tags=None, trig_rows=None, uniform_rows=0, step_pages=None,
+                    token_packed_main=False):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -375,7 +403,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     what the stock sequence leaves; distinct groups touch distinct pages.
     """
     if _verify_ok(pool, layers, compress_ratio, dcp, compressed_dcp, ring_tags,
-                  uniform_rows):
+                  uniform_rows, token_packed_main=token_packed_main):
         return _verify_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
             compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
@@ -405,30 +433,55 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
             key, value, nk, positions, trig, norm_eps, rotary_dim, trig_rows
         )
     )(keys, values, select_stack([n[0] for n in norms]))
-    if fp8:
-        scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)
-        packed = jax.vmap(lambda k, v, s: pack_rows(k, v, fp8=True, k_scale=s[0], v_scale=s[1]))(
-            k, v, scales
+    if token_packed_main:
+        from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.cache import (
+            write_tokens_stacked,
         )
-    else:
-        packed = jax.vmap(lambda k, v: pack_rows(k, v, fp8=False))(k, v)
-    if layers[0].main_slot >= 0:
-        groups = _main_groups(layers)
-        lead = [g[0] for g in groups.values()]
-        main = jnp.stack([tables[i][1] for i in lead])
-        page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        main_rows = _row_writes(
-            _main_rows(pool, packed, layers, groups, page, offsets), page, offsets
-        )
-    else:
+
         main = jnp.stack([t[1] for t in tables])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        main_rows = _row_writes(packed, page, offsets)
-    # One call for the main rows, the compressed pairs and the ring (`write_step_cache`)
-    # when the ring rows were read before (none of its operands then reads the pool).
-    one_call = envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE and ring_tags is not None
-    if not one_call:
-        pool = write_main_rows(pool, *main_rows)
+        k_scales = jnp.asarray([lay.k_scale for lay in layers], jnp.float32)
+        v_scales = jnp.asarray([lay.v_scale for lay in layers], jnp.float32)
+        pool = write_tokens_stacked(
+            pool,
+            k,
+            v,
+            page,
+            logical,
+            [lay.main_slot for lay in layers],
+            k_scales,
+            v_scales,
+            requests=nreq,
+        )
+        one_call = False
+        main_rows = None
+    else:
+        if fp8:
+            scales = jnp.asarray(
+                [[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32
+            )
+            packed = jax.vmap(
+                lambda k, v, s: pack_rows(k, v, fp8=True, k_scale=s[0], v_scale=s[1])
+            )(k, v, scales)
+        else:
+            packed = jax.vmap(lambda k, v: pack_rows(k, v, fp8=False))(k, v)
+        if layers[0].main_slot >= 0:
+            groups = _main_groups(layers)
+            lead = [g[0] for g in groups.values()]
+            main = jnp.stack([tables[i][1] for i in lead])
+            page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
+            main_rows = _row_writes(
+                _main_rows(pool, packed, layers, groups, page, offsets), page, offsets
+            )
+        else:
+            main = jnp.stack([t[1] for t in tables])
+            page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
+            main_rows = _row_writes(packed, page, offsets)
+        # One call for main rows, compressed pairs and ring (`write_step_cache`)
+        # when ring rows were read before (none of its operands reads the pool).
+        one_call = envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE and ring_tags is not None
+        if not one_call:
+            pool = write_main_rows(pool, *main_rows)
 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
@@ -475,12 +528,22 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
 
 
 def _verify_ok(
-    pool, layers, ratio, dcp, compressed_dcp, ring_tags, uniform_rows
+    pool,
+    layers,
+    ratio,
+    dcp,
+    compressed_dcp,
+    ring_tags,
+    uniform_rows,
+    *,
+    token_packed_main: bool = False,
 ) -> bool:
     """`_verify_writes` applies: a uniform verify step of one compression group per
-    request, the ring rows read before the call, paired full main groups, no DCP."""
+    request, the ring rows read before the call, paired full main groups, no DCP,
+    and token-major main KV (`write_verify_step_cache` writes token-major rows)."""
     return (
-        envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE
+        not token_packed_main
+        and envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE
         and ring_tags is not None
         and uniform_rows == ratio
         and dcp is None

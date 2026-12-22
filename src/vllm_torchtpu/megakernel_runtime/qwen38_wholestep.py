@@ -40,7 +40,14 @@ from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_st
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
 
-from .qwen38_segment_call import GDN_BLOCKS, GDN_META, T_VERIFY, gdn_prep, prep_rows
+from .qwen38_segment_call import (
+    GDN_BLOCKS,
+    GDN_META,
+    T_VERIFY,
+    gdn_meta_count,
+    gdn_prep,
+    prep_rows,
+)
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
     expert_slots,
@@ -53,6 +60,7 @@ logger = init_logger(__name__)
 
 FIRST_LAYER, LAST_LAYER = 3, 47  # kernel covers model layers [FIRST_LAYER, LAST_LAYER)
 L_WHOLE = LAST_LAYER - FIRST_LAYER
+WHOLE_CHUNK_ROWS = 64  # request-aligned row chunk limit for B > 64 (e.g. b96, b128)
 
 
 def stacked_mamba_operands() -> bool:
@@ -217,7 +225,10 @@ class _WholeKind:
 
         @torch.library.custom_op(name, mutates_args=())
         def op(hidden: torch.Tensor, args: list[torch.Tensor]) -> list[torch.Tensor]:
-            return list(self.callable_for(int(hidden.shape[0]))(hidden, *args))
+            B = int(hidden.shape[0])
+            if B > WHOLE_CHUNK_ROWS:
+                return self._chunked(hidden, args, B)
+            return list(self.callable_for(B)(hidden, *args))
 
         @op.register_fake
         def _(hidden, args):
@@ -232,6 +243,80 @@ class _WholeKind:
 
         self.op = op
         self.pool_index = -1
+
+    def _chunked(
+        self, hidden: torch.Tensor, args: list[torch.Tensor], B: int
+    ) -> list[torch.Tensor]:
+        """`B > WHOLE_CHUNK_ROWS` (e.g. 96 = 64 + 32, 128 = 64 + 64) as consecutive
+        whole-step calls over request-aligned row chunks (`T_VERIFY` rows per request).
+        Requests are independent across chunks; the unified pool is threaded from one
+        chunk to the next so buffer donation updates it in place with no extra copy.
+        """
+        n_w = self.pool_index
+        w = args[:n_w]
+        pool = args[n_w]
+        n_att = -(-self.L // self.g.att_every)
+        n_gdn = self.L - n_att
+        pre_rows, stack_rows = self.kw["pre_rows"], self.kw["stack_rows"]
+        n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows)
+        meta = args[n_w + 1 : n_w + 1 + n_meta]
+        n_tab = 3 * len(self.qsa)
+        i_tab = n_w + 1 + n_meta
+        tables = args[i_tab : i_tab + n_tab]
+        positions, qsl, ctx, rope = args[i_tab + n_tab : i_tab + n_tab + 4]
+        rest = args[i_tab + n_tab + 4 :]
+        n_total = int(ctx.shape[0])
+        outs: list[torch.Tensor] = []
+        stats: list[torch.Tensor] = []
+        for r0 in range(0, B, WHOLE_CHUNK_ROWS):
+            b = min(WHOLE_CHUNK_ROWS, B - r0)
+            s0, ns = r0 // T_VERIFY, b // T_VERIFY
+            qsl_c = qsl[s0 : s0 + ns + 1] - qsl[s0 : s0 + 1]
+            ctx_s = ctx[s0 : s0 + ns]
+            ctx_c = torch.where(qsl_c[1:] > qsl_c[:-1], ctx_s, torch.zeros_like(ctx_s))
+            if pre_rows is not None:
+                meta_c = [x[:, s0 : s0 + ns] for x in meta]
+            elif stack_rows is not None:
+                st, off, ck, mqsl, mseq = meta
+                mqsl_c = mqsl[s0 : s0 + ns + 1] - mqsl[s0 : s0 + 1]
+                meta_c = [
+                    st[:, s0 : s0 + ns],
+                    off,
+                    ck[:, s0 : s0 + ns],
+                    mqsl_c,
+                    mseq[s0 : s0 + ns],
+                ]
+            else:
+                meta_c = []
+                for i in range(0, n_meta, GDN_META):
+                    st, off, ck, mqsl, mseq = meta[i : i + GDN_META]
+                    mqsl_c = mqsl[s0 : s0 + ns + 1] - mqsl[s0 : s0 + 1]
+                    meta_c += [
+                        st[s0 : s0 + ns],
+                        off,
+                        ck[s0 : s0 + ns],
+                        mqsl_c,
+                        mseq[s0 : s0 + ns],
+                    ]
+            tabs_c = [t.reshape(n_total, -1)[s0 : s0 + ns].reshape(-1) for t in tables]
+            pos_c = positions[r0 : r0 + b]
+            res = self.callable_for(b)(
+                hidden[r0 : r0 + b],
+                *w,
+                pool,
+                *meta_c,
+                *tabs_c,
+                pos_c,
+                qsl_c,
+                ctx_c,
+                rope,
+                *rest,
+            )
+            outs.append(res[0])
+            pool = res[1]
+            if len(res) > 2:
+                stats.append(res[2])
+        return [torch.cat(outs, dim=0), pool] + ([stats[0]] if stats else [])
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
@@ -325,7 +410,7 @@ class Qwen38WholeStep(nn.Module):
                 L=layers,
                 first="qsa",
                 pool_gdn=True,
-                qsa=dict(budget=budget),
+                qsa=dict(budget=budget, plane_major_kv=bool(envs.VLLM_TPU_QSA_TP8)),
                 step=True,
                 indexed=dict(
                     max_groups=max_groups,

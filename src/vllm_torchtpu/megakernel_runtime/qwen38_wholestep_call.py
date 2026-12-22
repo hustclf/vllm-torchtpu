@@ -412,6 +412,7 @@ def build_wholestep_call(
     pre_rows: tuple[int, int] | None = None,
     ckpt_write: bool | None = None,
     row_io: bool = False,
+    plane_major_kv: bool | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
@@ -429,6 +430,8 @@ def build_wholestep_call(
     T = T_VERIFY
     if ckpt_write is None:
         ckpt_write = envs.VLLM_TPU_MK_GDN_CKPT_WRITE
+    if plane_major_kv is None:
+        plane_major_kv = bool(envs.VLLM_TPU_QSA_TP8)
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
     scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
@@ -461,7 +464,7 @@ def build_wholestep_call(
             L=layers,
             first="qsa",
             pool_gdn=True,
-            qsa=dict(budget=budget),
+            qsa=dict(budget=budget, plane_major_kv=plane_major_kv),
             step=True,
             indexed=dict(
                 max_groups=max_groups,
@@ -649,6 +652,7 @@ def build_wholestep_call(
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
             trig_rows=rope_rows, uniform_rows=T, step_pages=pages,
+            token_packed_main=plane_major_kv,
         )
 
     writes = jax.shard_map(

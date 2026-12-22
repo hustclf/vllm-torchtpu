@@ -166,7 +166,7 @@ def replicated_token_shard_enabled() -> bool:
 
 def _token_sharded_replicated_graph_allowed(flag: str) -> bool:
     """The guards shared by every route into ``Qwen4ExpBackboneRP``."""
-    if envs.VLLM_TPU_QSA_COMPRESSED_DCP:
+    if envs.VLLM_TPU_QSA_TP8 or envs.VLLM_TPU_QSA_COMPRESSED_DCP:
         return False
     from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
         sparse_core_all_gather_offload,
@@ -315,6 +315,12 @@ def microbatch_enabled() -> bool:
 
 def _decide_microbatch() -> bool:
     if not envs.VLLM_TPU_SP_MICROBATCH_OVERLAP:
+        return False
+    if envs.VLLM_TPU_QSA_TP8:
+        logger.warning_once(
+            "VLLM_TPU_SP_MICROBATCH_OVERLAP is ignored under VLLM_TPU_QSA_TP8 "
+            "(full 8K prefill chunks use the fused TP8 sparse/dense pipeline)."
+        )
         return False
     if envs.VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF:
         logger.warning_once(

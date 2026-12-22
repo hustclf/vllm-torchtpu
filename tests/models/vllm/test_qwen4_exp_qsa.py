@@ -438,3 +438,114 @@ def test_tp8_checkpoint_is_sharded_before_packing(monkeypatch, fp8):
             assert torch.equal(projection.weight_scale, scale)
             reference = (checkpoint.float() / scale[:, None]).to(torch.float8_e4m3fn)
             assert torch.equal(packed.T.float(), reference.float())
+
+
+def test_tp8_packed_projection_kn_bridge(monkeypatch):
+    """Megakernel `kn()` extracts exact [K, N] BF16 weights from `_PackedProjection`
+    (zero-copy in BF16 mode, column-dequantized in `VLLM_TPU_QSA_TP8_FP8=1` mode)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.megakernel_runtime.qwen38_weights import kn
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    for fp8 in (False, True):
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8_FP8", fp8)
+        with torch.device("cpu"):
+            model = Qwen4ExpQSA(
+                config=attention_config(),
+                tp_size=8,
+                tp_rank=3,
+                max_model_len=128,
+                cache_dtype="fp8",
+                pooled=True,
+                prefix="model.layers.3.self_attn",
+            )
+            q_ckpt = torch.randn((12288, 2560), dtype=torch.bfloat16)
+            o_ckpt = torch.randn((2560, 6144), dtype=torch.bfloat16)
+            model.load_weights([("q_proj.weight", q_ckpt), ("o_proj.weight", o_ckpt)])
+            q_kn = kn(model.q_proj, 2560, 1536)
+            o_kn = kn(model.o_proj, 768, 2560)
+            assert q_kn.shape == (2560, 1536) and q_kn.dtype == torch.bfloat16
+            assert o_kn.shape == (768, 2560) and o_kn.dtype == torch.bfloat16
+            q_ref = q_ckpt[3 * 1536 : 4 * 1536].T
+            o_ref = o_ckpt[:, 3 * 768 : 4 * 768].T
+            if not fp8:
+                assert torch.equal(q_kn, q_ref)
+                assert torch.equal(o_kn, o_ref)
+            else:
+                assert (
+                    torch.nn.functional.cosine_similarity(
+                        q_kn.float().flatten(), q_ref.float().flatten(), dim=0
+                    )
+                    > 0.999
+                )
+                assert (
+                    torch.nn.functional.cosine_similarity(
+                        o_kn.float().flatten(), o_ref.float().flatten(), dim=0
+                    )
+                    > 0.999
+                )
+
+
+def test_tp8_env_safeguards_rp_graph_microbatch_and_megakernel_config(monkeypatch):
+    """Under exp-711g77y4i0's c32 env vars + `VLLM_TPU_QSA_TP8=1`:
+    1) Redundant `Qwen4ExpBackboneRP` graph (`replicated_token_shard_enabled` /
+       `decode_req_shard_enabled`) and `microbatch_enabled` are disabled;
+    2) `validate_config` permits `VLLM_TPU_MEGAKERNEL` with `whole=1` + `WHOLE_L47=1`,
+       and rejects segment-only MK or `MAIN_KV_DCP=2`."""
+    from tests.models.vllm.test_qwen4_exp_parallel import config as build_cfg
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qcfg
+    from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
+
+    monkeypatch.setenv(
+        "LIBTPU_INIT_ARGS",
+        "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true "
+        "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_SP_MICROBATCH_OVERLAP", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_MAMBA_TAIL_FOLD", False)
+    sp._microbatch_decision = None
+    try:
+        assert sp.replicated_token_shard_enabled() is False
+        assert sp.decode_req_shard_enabled() is False
+        assert sp.microbatch_enabled() is False
+    finally:
+        sp._microbatch_decision = None
+
+    cfg = build_cfg()
+    cfg.parallel_config.tensor_parallel_size = 8
+    cfg.parallel_config.data_parallel_size = 1
+    cfg.parallel_config.enable_expert_parallel = True
+    cfg.cache_config.cache_dtype = "fp8"
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "0")
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 0)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_L47", True)
+    monkeypatch.setattr(
+        envs,
+        "VLLM_TPU_MEGAKERNEL",
+        "whole=1,wholeshard=1,wholeunion=1,wholerows=128,wholephys=1",
+    )
+    # Valid whole-step MK + TP8 prefill configuration must pass cleanly.
+    qcfg.validate_config(cfg)
+
+    # Segment-only MK (whole=0) must be rejected under TP8.
+    monkeypatch.setattr(envs, "VLLM_TPU_MEGAKERNEL", "buckets=16:64")
+    with pytest.raises(ValueError, match="whole=1 and VLLM_TPU_MK_WHOLE_L47=1"):
+        qcfg.validate_config(cfg)
+
+    # whole=1 without WHOLE_L47=1 must also be rejected under TP8.
+    monkeypatch.setattr(envs, "VLLM_TPU_MEGAKERNEL", "whole=1,wholerows=128")
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_L47", False)
+    with pytest.raises(ValueError, match="whole=1 and VLLM_TPU_MK_WHOLE_L47=1"):
+        qcfg.validate_config(cfg)
+
+    # DCP=2 must be rejected under TP8.
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_L47", True)
+    monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 2)
+    with pytest.raises(ValueError, match="no DCP"):
+        qcfg.validate_config(cfg)

@@ -617,10 +617,23 @@ def validate_config(cfg):
             or c.cache_dtype not in ("fp8", "fp8_e4m3")
         ):
             raise ValueError("TP8 QSA needs eight ranks, a unified FP8 pool and no DCP")
-        # The native megakernel assumes token-major KV and unpacked weights.
+        # Target main-KV pages use plane-major layout under TP8 QSA prefill.
+        # Only the whole-step decode megakernel (covering all target QSA layers
+        # including L47) reads and writes plane-major main KV; segment-only MK
+        # (`select_for_kernel`) remains unsupported.
         mk = str(envs.VLLM_TPU_MEGAKERNEL or "").strip().lower()
         if mk not in ("", "0", "false", "off"):
-            raise ValueError("TP8 QSA prefill requires VLLM_TPU_MEGAKERNEL to be off")
+            parts = [p.strip() for p in mk.split(",") if p.strip()]
+            whole_on = any(
+                p.startswith("whole=")
+                and p[len("whole=") :] in ("1", "true", "on", "yes")
+                for p in parts
+            )
+            if not (whole_on and envs.VLLM_TPU_MK_WHOLE_L47):
+                raise ValueError(
+                    "TP8 QSA prefill with VLLM_TPU_MEGAKERNEL requires "
+                    "whole=1 and VLLM_TPU_MK_WHOLE_L47=1"
+                )
 
     # The QSA main-KV split over TP rank pairs is this model's own path (vLLM's
     # decode_context_parallel_size stays 1, rejected above): it shards the

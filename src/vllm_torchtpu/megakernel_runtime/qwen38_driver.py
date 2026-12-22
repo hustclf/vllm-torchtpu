@@ -235,8 +235,9 @@ def _cpu_proxy(m: Any, memo: dict | None = None) -> Any:
 # writes a fresh pool that `_run` copies back into the live cache (bisecting a served
 # hang).
 NO_DONATE = False
-# Largest whole-step bucket: its VMEM plan fits up to 96 rows (`wholestep_tiles`).
-WHOLE_MAX_ROWS = 96
+# Largest whole-step bucket: buckets <= 64 run in one kernel call, and 96 / 128 run as
+# request-aligned 64-row chunks (`_WholeKind._chunked` + `DraftKind._chunked`).
+WHOLE_MAX_ROWS = 128
 MK_DRAFT_LOOP_MAX_ROWS = 16  # T=1 draft kernel rows measured on TPU (j-d06a37a7)
 # Model steps after warmup (verify steps; any step once disabled) by which a `whole=1`
 # server must have made a whole-step call.

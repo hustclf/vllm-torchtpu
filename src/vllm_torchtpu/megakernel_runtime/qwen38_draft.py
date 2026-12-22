@@ -77,6 +77,7 @@ from .qwen38_wholestep_inputs import qsa_step_inputs
 logger = init_logger(__name__)
 
 STEP0_T, LOOP_T = 4, 1  # query rows per request: draft step 0 (verify rows), loop steps
+DRAFT_CHUNK_ROWS = 64  # request-aligned row chunk limit for step-0 B > 64 (b96, b128)
 # Skip idle request slots in the served request loop (`QSAFullIndexedBlock.skip_idle`).
 SKIP_IDLE = True
 
@@ -316,7 +317,10 @@ class DraftKind:
 
         @torch.library.custom_op(f"qwen38_mk::{tag}", mutates_args=())
         def op(hidden: torch.Tensor, args: list[torch.Tensor]) -> list[torch.Tensor]:
-            return list(self.callable_for(int(hidden.shape[0]))(hidden, *args))
+            B = int(hidden.shape[0])
+            if B > DRAFT_CHUNK_ROWS:
+                return self._chunked(hidden, args, B)
+            return list(self.callable_for(B)(hidden, *args))
 
         @op.register_fake
         def _(hidden, args):
@@ -331,6 +335,74 @@ class DraftKind:
             return out
 
         self.op = op
+
+    def _chunked(
+        self, hidden: torch.Tensor, args: list[torch.Tensor], B: int
+    ) -> list[torch.Tensor]:
+        """`B > DRAFT_CHUNK_ROWS` (step 0 at 96 or 128 rows) as consecutive draft calls
+        over request-aligned 64-row chunks, threading the donated pool in place."""
+        n_w = self.pool_index
+        w = args[:n_w]
+        pool = args[n_w]
+        ring, main, comp, positions, starts, context, rope, k_norm, ik_norm = args[
+            n_w + 1 : n_w + 10
+        ]
+        rest = args[n_w + 10 :]
+        n_total = int(context.shape[0])
+        res_list: list[torch.Tensor] = []
+        tok_list: list[torch.Tensor] = []
+        carried_list: list[torch.Tensor] = []
+        for r0 in range(0, B, DRAFT_CHUNK_ROWS):
+            b = min(DRAFT_CHUNK_ROWS, B - r0)
+            s0, ns = r0 // self.T, b // self.T
+            qsl_c = starts[s0 : s0 + ns + 1] - starts[s0 : s0 + 1]
+            ctx_s = context[s0 : s0 + ns]
+            ctx_c = torch.where(qsl_c[1:] > qsl_c[:-1], ctx_s, torch.zeros_like(ctx_s))
+            tabs_c = [
+                t.reshape(n_total, -1)[s0 : s0 + ns].reshape(-1)
+                for t in (ring, main, comp)
+            ]
+            pos_c = positions[r0 : r0 + b]
+            if self.carry is None:
+                rest_c = list(rest)
+            else:
+                cr = rest[-1][s0 : s0 + ns]
+                neg = torch.full_like(cr, -1)
+                cr_c = torch.where((cr >= r0) & (cr < r0 + b), cr - r0, neg)
+                rest_c = [*rest[:-1], cr_c]
+            out_c = self.callable_for(b)(
+                hidden[r0 : r0 + b],
+                *w,
+                pool,
+                *tabs_c,
+                pos_c,
+                qsl_c,
+                ctx_c,
+                rope,
+                k_norm,
+                ik_norm,
+                *rest_c,
+            )
+            res_list.append(out_c[0])
+            tok_list.append(out_c[1])
+            pool = out_c[2]
+            if self.carry is not None:
+                carried_list.append(out_c[3])
+        out: list[torch.Tensor] = [
+            torch.cat(res_list, dim=0),
+            torch.cat(tok_list, dim=0),
+            pool,
+        ]
+        if self.carry is not None:
+            carried_cat = torch.cat(carried_list, dim=0)
+            want = int(rest[-1].shape[0])
+            if carried_cat.shape[0] < want:
+                pad = carried_cat.new_full(
+                    (want - carried_cat.shape[0], carried_cat.shape[1]), -1
+                )
+                carried_cat = torch.cat([carried_cat, pad], dim=0)
+            out.append(carried_cat[:want])
+        return out
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
