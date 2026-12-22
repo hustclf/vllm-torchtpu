@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Three-head TP8 QSA for Qwen3.8. Outputs are local projection partials."""
 
+import math
 from typing import NamedTuple
 
 import jax
@@ -102,8 +103,9 @@ def attend(
     # Fresh BF16 chunks can stream the cache one 512-token tile at a time.
     # The pipeline builds its own bitmap while prefetching the next tile.
     fresh = contiguous and prefill_start == 0 and scales[4] is None
+    pool_bytes = math.prod(pool.shape) * jnp.dtype(pool.dtype).itemsize
     indices_only = (
-        stream_dense or contiguous or len(table) > 1 or pool.nbytes > 16 * 2**30
+        stream_dense or contiguous or len(table) > 1 or pool_bytes > 16 * 2**30
     )
 
     def select(full, max_groups=None):

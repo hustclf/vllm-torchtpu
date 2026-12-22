@@ -826,6 +826,51 @@ def test_tp8_serving_prefill_route(monkeypatch, tokens, starts, context, route):
         )
 
 
+@pytest.mark.parametrize(
+    "tokens,starts,context,expected_route",
+    [
+        (8192, [0, 8192], [0], "aligned"),
+        (8192, [0, 8192], [24576], "dense"),
+        (8192, [0, 8192], [112 * 1024], "packed"),
+        (4096, [0, 4096], [24576], "packed"),
+    ],
+)
+def test_tp8_serving_large_pool_avoids_1kib_direct_paged(
+    monkeypatch, tokens, starts, context, expected_route
+):
+    """Above 16 GiB pool, non-dense cached chunks route to packed qsa_prefill."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import kv_prefill, serving
+
+    class Routed(Exception):
+        pass
+
+    def aligned(*args, **kwargs):
+        raise Routed("dense" if kwargs["stream_dense"] else "aligned")
+
+    def writer(*args, **kwargs):
+        raise Routed("packed")
+
+    monkeypatch.setattr(serving, "qsa_layer", aligned)
+    monkeypatch.setattr(kv_prefill, "project_and_write", writer)
+    x, weights, trig, pool, *_ = _specs(tokens, 262144)
+    big_pool = jax.ShapeDtypeStruct((117438, 512, 1, 4, 256), pool.dtype)
+    pos = jnp.arange(tokens, dtype=jnp.int32) + context[0]
+    table = jnp.arange(len(context) * 515, dtype=jnp.int32)
+    with jax.disable_jit(), pytest.raises(Routed, match=expected_route):
+        serving.tp8_qsa_step(
+            jnp.zeros(x.shape, x.dtype),
+            *weights,
+            pos,
+            trig,
+            big_pool,
+            jnp.array(starts, jnp.int32),
+            jnp.array(context, jnp.int32),
+            jnp.arange(len(context), dtype=jnp.int32),
+            table,
+            table,
+        )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.usefixtures("_require_tpu7x")
 def test_tp8_packed_prefill_cache_preserves_sibling():

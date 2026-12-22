@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target TP8 QSA over the framework's native, optionally paired FP8 pool."""
 
+import math
 from collections.abc import Callable
 
 import jax
@@ -275,7 +276,8 @@ def tp8_qsa_step(
     if limit > tokens:
         cached = single & (starts[1] == tokens) & (context[0] > 0)
         cached &= (context[0] % 128 == 0) & (context[0] <= limit - tokens)
-        if pool.nbytes <= 16 * 2**30:
+        pool_bytes = math.prod(pool.shape) * jnp.dtype(pool.dtype).itemsize
+        if pool_bytes <= 16 * 2**30:
             mode = jnp.where(cached, len(paths), mode)
             paths.append(lambda c: prefill(c, past=context[0]))
         if (
