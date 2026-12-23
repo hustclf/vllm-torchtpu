@@ -1003,13 +1003,18 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
 
 def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
     """Run real offline TPU v7x (`tpu7x:2x2x1`, 8 TensorCores) XLA + Mosaic +
-    32.00 MiB scoped-VMEM AOT compilation in a single worker process (avoiding
-    `/tmp/libtpu_lockfile` contention under `pytest -n 8`) across:
+    32.00 MiB scoped-VMEM AOT compilation in a single non-xdist process across:
     1) all 9 `pooled_ple_uniform` whole-step buckets `b4..b128` (`10240` ch),
     2) all 17 `c32` `tp8_qsa_step`, `tp8_qsa_token_select_step`, and
        `tp8_qsa_token_attend_step` buckets `4..8192` (`61.57 GiB` pool)."""
     import importlib.util
+    import os
 
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        pytest.skip(
+            "libtpu offline AOT holds process-wide /tmp/libtpu_lockfile; "
+            "run without pytest-xdist (-n 0)"
+        )
     if importlib.util.find_spec("libtpu") is None:
         pytest.skip("libtpu not installed in this Python environment")
 
