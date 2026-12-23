@@ -679,6 +679,7 @@ def test_pooled_ple_uniform_b128_vmem_budget_cpu(monkeypatch):
 
     def _capture_pallas_call(kernel, *, grid_spec, out_shape, **kw):
         captured["grid_spec"] = grid_spec
+        kw["interpret"] = True
         call = orig_pallas_call(kernel, grid_spec=grid_spec, out_shape=out_shape, **kw)
 
         def _wrapped(*call_args):
@@ -717,11 +718,12 @@ def test_pooled_ple_uniform_b128_vmem_budget_cpu(monkeypatch):
         if ms_name.endswith("VMEM"):
             vmem_bytes += int(np.prod(arg.shape)) * np.dtype(arg.dtype).itemsize
     for sc in gs.scratch_shapes:
+        aval = getattr(sc, "inner_aval", sc)
         ms_name = str(getattr(sc, "memory_space", "")).upper()
-        if ms_name.endswith("VMEM") and hasattr(sc, "dtype"):
-            dt = np.dtype(sc.dtype)
+        if "VMEM" in ms_name and hasattr(aval, "dtype") and hasattr(aval, "shape"):
+            dt = np.dtype(aval.dtype)
             if dt.kind in ("b", "i", "u", "f"):
-                vmem_bytes += int(np.prod(sc.shape)) * dt.itemsize
+                vmem_bytes += int(np.prod(aval.shape)) * dt.itemsize
     # Static VMEM buffers must stay <= 24.5 MiB (was 28.75 MiB + spill = 33.09 MiB).
     mib = vmem_bytes / 1024**2
     assert 15.0 <= mib <= 24.5, (
@@ -798,10 +800,18 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     """Execute `pooled_ple_uniform` on CPU under TPU interpret mode across b4..b128
     (including full 32-request 10240-channel `whole_b128`) and assert 0-ULP bit-exact
     output rows (`uint16`) and pool bytes (`uint8`)."""
+    from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
 
+    orig_pallas_call = pl.pallas_call
+
+    def _cpu_pallas_call(*a, **kw):
+        kw["interpret"] = True
+        return orig_pallas_call(*a, **kw)
+
+    monkeypatch.setattr(pl, "pallas_call", _cpu_pallas_call)
     monkeypatch.setattr(pltpu, "with_memory_space_constraint", lambda x, *_: x)
 
     streams = 4
@@ -831,10 +841,7 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
         jnp.asarray(rng.normal(size=channels) * 0.3, jnp.bfloat16) for _ in range(3)
     )
     args = (hidden, key, key_inv, value, kw, qw, nw, weight, pool, *meta)
-    with (
-        jax.default_device(jax.devices("cpu")[0]),
-        pltpu.force_tpu_interpret_mode(),
-    ):
+    with jax.default_device(jax.devices("cpu")[0]):
         pool_ref, out_ref = _reference_tpu_fused_ple_uniform(*args)
         pool_served, out_served = _served_ple_layer(*args)
         pool_new, out_new = pooled_ple_uniform(*args, eps=1e-6, dilation=3, state_len=9)
