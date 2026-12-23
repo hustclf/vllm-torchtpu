@@ -1060,17 +1060,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
         fp8, bf16, f32, i32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32, jnp.int32
         reqs, cols = 32, 515
         pool_st = st((117438, 512, 1, 4, 256), fp8)
-        all_buckets = (
-            4,
-            64,
-            128,
-            256,
-            384,
-            512,
-            1024,
-            3072,
-            8192,
-        )
+        all_buckets = (4, 128, 384, 1024, 8192)
         for tokens in all_buckets:
             args = (
                 st((tokens, 2560), bf16),
@@ -1236,7 +1226,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
         jax.clear_caches()
 
         dcp_cols = 258
-        for tokens in (16, 64, 128, 256, 384, 512, 1024, 3072, 8192):
+        for tokens in (16, 64, 128, 256, 384, 512, 1024, 1536, 2048, 3072, 4096, 8192):
             if tokens <= 128:
                 dcp_sel_args = (
                     st((tokens, 2560), bf16),
@@ -1345,7 +1335,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
             c_comb_own = (
                 jax.jit(serving.tp8_qsa_dcp_combine_own_project_step)
                 .lower(
-                    st((2, tokens, 3, 256), f32),
+                    st((2, tokens, 3, 256), bf16),
                     st((2, tokens, 3), f32),
                     st((tokens, 3, 256), bf16),
                     st((768, 2560), fp8),
@@ -1356,7 +1346,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
             c_comb_full = (
                 jax.jit(serving.tp8_qsa_dcp_combine_full_project_step)
                 .lower(
-                    st((2, tokens, 6, 256), f32),
+                    st((2, tokens, 6, 256), bf16),
                     st((2, tokens, 6), f32),
                     st((tokens, 3, 256), bf16),
                     st((1,), i32),

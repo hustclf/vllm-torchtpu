@@ -34,7 +34,7 @@ def _qsa_lse(
     v_scale=1.0,
     dcp=None,
 ):
-    """Direct paged attention returning (out_f32 [T, H, 256], lse_f32 [T, H])."""
+    """Direct paged attention returning (out_bf16 [T, H, 256], lse_f32 [T, H])."""
     tokens = len(query)
     if query.ndim != 3 or query.shape[1] not in (3, 6) or query.shape[2] != 256:
         raise ValueError("TP8 QSA LSE expects three or six 256-wide query heads")
@@ -43,7 +43,7 @@ def _qsa_lse(
         raise ValueError("TP8 QSA LSE expects 512 selected group IDs per row")
     if tokens == 0:
         return (
-            jnp.zeros((0, nh, 256), jnp.float32),
+            jnp.zeros((0, nh, 256), jnp.bfloat16),
             jnp.full((0, nh), -jnp.inf, jnp.float32),
         )
     groups = page_size(pool) // 4
@@ -51,21 +51,17 @@ def _qsa_lse(
     num_pages = len(pool)
     full = lengths[:, None] // 4
     dcp_world = 1 if dcp is None else int(dcp[1])
+    big = jnp.iinfo(jnp.int32).max
     if dcp is not None:
         rank0 = jnp.asarray(dcp[0], jnp.int32).reshape(())
         valid_sel = (
             (jnp.arange(512)[None, :] < full) & (gathered >= 0) & (gathered < full)
         )
         sel_owned = valid_sel & (((gathered // groups) % dcp_world) == rank0)
-        col_idx = jnp.arange(512, dtype=jnp.int32)[None, :]
-        slots = jnp.cumsum(sel_owned.astype(jnp.int32), axis=1) - 1
-        slots = jnp.where(sel_owned, slots, 512 + col_idx)
-        row_idx = jnp.arange(tokens, dtype=jnp.int32)[:, None]
-        compacted = (
-            jnp.zeros((tokens, 1024), jnp.int32)
-            .at[row_idx, slots]
-            .set(jnp.maximum(gathered, 0), unique_indices=True)[:, :512]
+        sorted_owned = jax.lax.sort(
+            jnp.where(sel_owned, gathered, big), dimension=1, is_stable=False
         )
+        compacted = jnp.where(sorted_owned < big, sorted_owned, 0)
         counts_1d = jnp.sum(sel_owned.astype(jnp.int32), axis=1)
         tail_owned = (
             (lengths > 0)
@@ -75,9 +71,12 @@ def _qsa_lse(
         rems_1d = jnp.where(tail_owned, lengths % 4, 0).astype(jnp.int32)
         tail_ids = jnp.where(tail_owned[:, None], full, 0)
     else:
-        live = jnp.arange(512)[None, :] < full
-        compacted = jnp.where(live, jnp.maximum(gathered, 0), 0)
-        counts_1d = jnp.minimum(jnp.maximum(lengths, 0) // 4, 512).astype(jnp.int32)
+        live = (jnp.arange(512)[None, :] < full) & (gathered >= 0) & (gathered < full)
+        sorted_live = jax.lax.sort(
+            jnp.where(live, gathered, big), dimension=1, is_stable=False
+        )
+        compacted = jnp.where(sorted_live < big, sorted_live, 0)
+        counts_1d = jnp.sum(live.astype(jnp.int32), axis=1)
         rems_1d = jnp.where(lengths > 0, lengths % 4, 0).astype(jnp.int32)
         tail_ids = jnp.where(lengths[:, None] % 4 != 0, full, 0)
 
@@ -85,7 +84,8 @@ def _qsa_lse(
     phys = _physical(compacted, table, groups, num_pages, dcp_world).reshape(-1)
     scale = k_scale * math.log2(math.e) / 16
 
-    padded = pl.cdiv(max(tokens, 16), 16) * 16
+    chunk = 8
+    padded = pl.cdiv(max(tokens, chunk), chunk) * chunk
     pad_rows = padded - tokens
     query_8 = jnp.pad(query, ((0, pad_rows), (0, 8 - nh), (0, 0)))
     counts_in = jnp.pad(counts_1d, (0, pad_rows)) if pad_rows else counts_1d
@@ -121,7 +121,6 @@ def _qsa_lse(
         counts_in = jnp.pad(counts_in, (0, pf_width - padded))
         rems_in = jnp.pad(rems_in, (0, pf_width - padded))
         tails_in = jnp.pad(tails_in, (0, pf_width - padded))
-    chunk = 64 if padded % 64 == 0 else 16
     depth = 4
 
     def ring_kernel(
@@ -137,6 +136,9 @@ def _qsa_lse(
         lse_out,
         ring,
         tail_ring,
+        m_ref,
+        l_ref,
+        acc_ref,
         sem,
         tail_sem,
     ):
@@ -148,16 +150,6 @@ def _qsa_lse(
             row = base + i
             count = cnts[row]
             rem = rems[row]
-            has_kv = (count > 0) | (rem > 0)
-            if not wait:
-
-                @pl.when(has_kv & (count < 512))
-                def clear_buf():
-                    ring[slot] = jnp.zeros((2, 512, 4, 256), pool.dtype)
-
-                @pl.when(has_kv & (rem == 0))
-                def clear_tail():
-                    tail_ring[slot] = jnp.zeros((2, 4, 256), pool.dtype)
 
             @pl.loop(0, pl.cdiv(count, 8))
             def copy_packets(p):
@@ -169,7 +161,7 @@ def _qsa_lse(
                     for side in range(2):
                         dma = pltpu.make_async_copy(
                             carrier.at[pl.ds(grp0 + (component + side) * groups, 8)],
-                            ring.at[slot, side, pl.ds(j0, 8)],
+                            ring.at[slot * 2 + side, pl.ds(j0, 8)],
                             sem.at[slot],
                         )
                         if wait:
@@ -179,16 +171,14 @@ def _qsa_lse(
 
                 @pl.when(bulk_kv[i * 64 + p] == 0)
                 def copy_singles():
-                    n_rem = jnp.minimum(count - j0, 8)
-
-                    @pl.loop(0, n_rem)
-                    def copy_one(k):
-                        j = j0 + k
-                        grp = kv[i * 512 + j]
+                    last_valid = count - 1
+                    for k in range(8):
+                        idx = jnp.minimum(j0 + k, last_valid)
+                        grp = kv[i * 512 + idx]
                         for side in range(2):
                             dma = pltpu.make_async_copy(
                                 carrier.at[grp + (component + side) * groups],
-                                ring.at[slot, side, j],
+                                ring.at[slot * 2 + side, j0 + k],
                                 sem.at[slot],
                             )
                             if wait:
@@ -202,7 +192,7 @@ def _qsa_lse(
                 for side in range(2):
                     tdma = pltpu.make_async_copy(
                         carrier.at[t_grp + (component + side) * groups],
-                        tail_ring.at[slot, side],
+                        tail_ring.at[slot * 2 + side, 0],
                         tail_sem.at[slot],
                     )
                     if wait:
@@ -212,14 +202,14 @@ def _qsa_lse(
 
         @pl.when(block_live == 0)
         def zero_block():
-            out[...] = jnp.zeros((chunk, 8, 256), jnp.float32)
+            out[...] = jnp.zeros((chunk, 8, 256), jnp.bfloat16)
             lse_out[...] = jnp.full((chunk, 8, 128), -jnp.inf, jnp.float32)
 
         @pl.when(block_live > 0)
         def run_block():
             @pl.when(block_live < chunk)
             def zero_trailing():
-                out[...] = jnp.zeros((chunk, 8, 256), jnp.float32)
+                out[...] = jnp.zeros((chunk, 8, 256), jnp.bfloat16)
                 lse_out[...] = jnp.full((chunk, 8, 128), -jnp.inf, jnp.float32)
 
             @pl.loop(0, jnp.minimum(depth, block_live))
@@ -237,34 +227,137 @@ def _qsa_lse(
 
                 @pl.when(~has_kv)
                 def zero_row():
-                    out[i] = jnp.zeros((8, 256), jnp.float32)
+                    out[i] = jnp.zeros((8, 256), jnp.bfloat16)
                     lse_out[i] = jnp.full((8, 128), -jnp.inf, jnp.float32)
 
                 @pl.when(has_kv)
                 def attend_row():
-                    key, value = (
-                        ring[slot, side].reshape(2048, 256).astype(jnp.bfloat16)
-                        for side in range(2)
+                    q_8 = q[i]
+                    n_tiles = pl.cdiv(count, 128)
+                    m_ref[...] = jnp.full((8, 128), -jnp.inf, jnp.float32)
+                    l_ref[...] = jnp.zeros((8, 128), jnp.float32)
+                    acc_ref[...] = jnp.zeros((8, 256), jnp.float32)
+
+                    @pl.loop(0, n_tiles)
+                    def tile_step(t):
+                        m_prev = m_ref[...]
+                        l_prev = l_ref[...]
+                        acc_prev = acc_ref[...]
+                        g0 = pl.multiple_of(t * 128, 128)
+                        k_raw = (
+                            ring[slot * 2, pl.ds(g0, 128)]
+                            .reshape(512, 256)
+                            .astype(jnp.bfloat16)
+                        )
+                        v_raw = (
+                            ring[slot * 2 + 1, pl.ds(g0, 128)]
+                            .reshape(512, 256)
+                            .astype(jnp.bfloat16)
+                        )
+                        kv_idx = t * 512 + jax.lax.broadcasted_iota(
+                            jnp.int32, (512, 256), 0
+                        )
+                        valid_kv = kv_idx < (count * 4)
+                        k_clean = jnp.where(valid_kv & (k_raw == k_raw), k_raw, 0)
+                        v_clean = jnp.where(valid_kv & (v_raw == v_raw), v_raw, 0)
+                        sc_idx = t * 512 + jax.lax.broadcasted_iota(
+                            jnp.int32, (8, 512), 1
+                        )
+                        valid_2d = sc_idx < (count * 4)
+                        score = (
+                            jnp.dot(q_8, k_clean.T, preferred_element_type=jnp.float32)
+                            * scale
+                        )
+                        score = jnp.where(valid_2d, score, -jnp.inf)
+                        tile_max = jnp.broadcast_to(
+                            jnp.max(score, axis=1, keepdims=True), (8, 128)
+                        )
+                        m_new = jnp.maximum(m_prev, tile_max)
+                        safe_128 = jnp.where(m_new == -jnp.inf, 0.0, m_new)
+                        safe_512 = jnp.concatenate([safe_128] * 4, axis=1)
+                        p = jnp.where(valid_2d, jnp.exp2(score - safe_512), 0.0)
+                        alpha_128 = jnp.where(
+                            m_prev == -jnp.inf,
+                            jnp.where(m_new == -jnp.inf, 1.0, 0.0),
+                            jnp.exp2(m_prev - safe_128),
+                        )
+                        alpha_256 = jnp.concatenate([alpha_128, alpha_128], axis=1)
+                        p_sum = jnp.broadcast_to(
+                            jnp.sum(p, axis=1, keepdims=True), (8, 128)
+                        )
+                        m_ref[...] = m_new
+                        l_ref[...] = l_prev * alpha_128 + p_sum
+                        acc_ref[...] = acc_prev * alpha_256 + jnp.dot(
+                            p.astype(jnp.bfloat16),
+                            v_clean,
+                            preferred_element_type=jnp.float32,
+                        )
+
+                    @pl.when(rem > 0)
+                    def fold_tail():
+                        m_prev = m_ref[...]
+                        l_prev = l_ref[...]
+                        acc_prev = acc_ref[...]
+                        tk_raw = (
+                            tail_ring[slot * 2].reshape(8, 256).astype(jnp.bfloat16)
+                        )
+                        tv_raw = (
+                            tail_ring[slot * 2 + 1].reshape(8, 256).astype(jnp.bfloat16)
+                        )
+                        t_valid_kv = (
+                            jax.lax.broadcasted_iota(jnp.int32, (8, 256), 0) < rem
+                        )
+                        tk_8 = jnp.where(t_valid_kv & (tk_raw == tk_raw), tk_raw, 0)
+                        tv_8 = jnp.where(t_valid_kv & (tv_raw == tv_raw), tv_raw, 0)
+                        tk_128 = jnp.pad(tk_8, ((0, 120), (0, 0)))
+                        tv_128 = jnp.pad(tv_8, ((0, 120), (0, 0)))
+                        t_valid_2d = (
+                            jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1) < rem
+                        )
+                        t_score = (
+                            jnp.dot(q_8, tk_128.T, preferred_element_type=jnp.float32)
+                            * scale
+                        )
+                        t_score = jnp.where(t_valid_2d, t_score, -jnp.inf)
+                        tile_max = jnp.broadcast_to(
+                            jnp.max(t_score, axis=1, keepdims=True), (8, 128)
+                        )
+                        m_new = jnp.maximum(m_prev, tile_max)
+                        safe_128 = jnp.where(m_new == -jnp.inf, 0.0, m_new)
+                        p = jnp.where(t_valid_2d, jnp.exp2(t_score - safe_128), 0.0)
+                        alpha_128 = jnp.where(
+                            m_prev == -jnp.inf,
+                            jnp.where(m_new == -jnp.inf, 1.0, 0.0),
+                            jnp.exp2(m_prev - safe_128),
+                        )
+                        alpha_256 = jnp.concatenate([alpha_128, alpha_128], axis=1)
+                        p_sum = jnp.broadcast_to(
+                            jnp.sum(p, axis=1, keepdims=True), (8, 128)
+                        )
+                        m_ref[...] = m_new
+                        l_ref[...] = l_prev * alpha_128 + p_sum
+                        acc_ref[...] = acc_prev * alpha_256 + jnp.dot(
+                            p.astype(jnp.bfloat16),
+                            tv_128,
+                            preferred_element_type=jnp.float32,
+                        )
+
+                    m_fin = m_ref[...]
+                    l_fin = l_ref[...]
+                    acc_fin = acc_ref[...]
+                    safe_l = jnp.maximum(l_fin, 1e-30)
+                    inv_l_128 = jnp.where(l_fin > 0, v_scale / safe_l, 0.0)
+                    inv_l_256 = jnp.concatenate([inv_l_128, inv_l_128], axis=1)
+                    head_128 = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) < nh
+                    head_256 = jnp.concatenate([head_128, head_128], axis=1)
+                    out[i] = jnp.where(head_256, acc_fin * inv_l_256, 0.0).astype(
+                        jnp.bfloat16
                     )
-                    valid = jnp.arange(2048) < count * 4
-                    tail_kv = tuple(
-                        tail_ring[slot, side].astype(jnp.bfloat16) for side in range(2)
+                    lse_out[i] = jnp.where(
+                        (l_fin > 0) & head_128,
+                        (m_fin + jnp.log2(safe_l)) * math.log(2.0),
+                        -jnp.inf,
                     )
-                    y_row, lse_row = _attend(
-                        q[i][:nh],
-                        None,
-                        key,
-                        value,
-                        valid,
-                        tail_kv,
-                        rem,
-                        scale,
-                        v_scale,
-                        return_lse=True,
-                    )
-                    out[i] = jnp.pad(y_row, ((0, 8 - nh), (0, 0)))
-                    lse_pad = jnp.pad(lse_row, (0, 128 - nh), constant_values=-jnp.inf)
-                    lse_out[i] = jnp.broadcast_to(lse_pad[None, :], (8, 128))
 
                 @pl.when(i + depth < block_live)
                 def refill():
@@ -289,14 +382,18 @@ def _qsa_lse(
             ],
             out_specs=(chunk_8, chunk_lse),
             scratch_shapes=[
-                pltpu.VMEM((depth, 2, 512, 4, 256), pool.dtype),
-                pltpu.VMEM((depth, 2, 4, 256), pool.dtype),
+                pltpu.VMEM((depth * 2, 512, 4, 256), pool.dtype),
+                pltpu.VMEM((depth * 2, 2, 4, 256), pool.dtype),
+                pltpu.VMEM((8, 128), jnp.float32),
+                pltpu.VMEM((8, 128), jnp.float32),
+                pltpu.VMEM((8, 256), jnp.float32),
                 pltpu.SemaphoreType.DMA((depth,)),
                 pltpu.SemaphoreType.DMA((depth,)),
             ],
         ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         out_shape=(
-            jax.ShapeDtypeStruct((padded, 8, 256), jnp.float32),
+            jax.ShapeDtypeStruct((padded, 8, 256), jnp.bfloat16),
             jax.ShapeDtypeStruct((padded, 8, 128), jnp.float32),
         ),
         name="qsa_tp8_paged_lse",
@@ -310,7 +407,7 @@ def _qsa_lse(
         bulk_in,
         pool.reshape(-1, 4, 256),
     )
-    return out_raw[:tokens, :nh, :], lse_raw[:tokens, 0, :nh]
+    return out_raw[:tokens, :nh, :], lse_raw[:tokens, :nh, 0]
 
 
 def qsa(

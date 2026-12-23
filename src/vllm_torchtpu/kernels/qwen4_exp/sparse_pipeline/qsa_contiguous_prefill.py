@@ -56,6 +56,7 @@ def _attend_block(
         mass[...] = jnp.zeros(mass.shape, jnp.float32)
         acc[...] = jnp.zeros(acc.shape, jnp.float32)
     positions = start_position + jnp.arange(q_rows)[None, :]
+    bitset_shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
 
     def step(slot, _, *, dense, first=False):
         tile, key, value = load_tile(slot, dense)
@@ -63,10 +64,12 @@ def _attend_block(
         visible = global_tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
 
         if not dense:
-            shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
             parts = kv_rows // 128
             signs = jnp.concatenate(
-                [masks[0, parts * tile + i, :][None, :] << shift for i in range(parts)],
+                [
+                    masks[0, parts * tile + i, :][None, :] << bitset_shift
+                    for i in range(parts)
+                ],
                 axis=0,
             )
             # A prefix hit can put the 2K boundary inside this Q block.
@@ -130,7 +133,7 @@ def _attend_block(
             (maximum[...] + jnp.log2(safe_mass)) * math.log(2.0),
             -jnp.inf,
         )
-        return y_flat, lse
+        return y_flat.astype(jnp.bfloat16), lse
     y = acc[...].T * (v_scale / jnp.maximum(mass[...], 1e-30))[:, None]
     y = y.astype(jnp.bfloat16) * jax.nn.sigmoid(
         g[...].reshape(rows, 256).astype(jnp.float32)

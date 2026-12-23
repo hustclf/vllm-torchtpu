@@ -996,6 +996,8 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(aligned_single):
                 max_query_len=4,
                 return_selected=(rk == 0),
             )
+            assert out_r.dtype == jnp.bfloat16
+            assert lse_r.dtype == jnp.float32
             outs_f32.append(out_r)
             lses_f32.append(lse_r)
             sels_dcp.append(np.asarray(sel_r))

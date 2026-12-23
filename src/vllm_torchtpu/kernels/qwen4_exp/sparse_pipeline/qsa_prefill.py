@@ -923,7 +923,6 @@ def _attention_dcp(
         last = ends[b]
         tile_count = sizes[b]
         own_rank = dcp_rank_ref[0]
-        masks[...] = compact[...]
 
         def transfer(slot, tile, limit, *, wait):
             max_col = jnp.maximum(limit - 1, 0) // (dcp_world * size)
@@ -938,10 +937,6 @@ def _attention_dcp(
                     dma.wait()
                 else:
                     dma.start()
-
-        @pl.when(tile_count > 0)
-        def first_tile():
-            transfer(0, tile_ids[0], last, wait=False)
 
         def load_tile(i, dense):
             del dense
@@ -958,33 +953,42 @@ def _attention_dcp(
             live = jnp.arange(_KV)[:, None] + g_start < last
             return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
 
-        heads_flat, lse_1d = _attend_block(
-            query,
-            None,
-            masks,
-            pos,
-            tile_count,
-            last <= FULL_PREFIX,
-            load_tile,
-            _KV,
-            scale_ref[0, :],
-            scale_ref[1, :],
-            maximum,
-            mass,
-            acc,
-            return_lse=True,
-            dcp_rank=own_rank,
-            dcp_world=dcp_world,
-        )
-        out[...] = heads_flat
-        lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
+        @pl.when(tile_count == 0)
+        def empty_block():
+            out[...] = jnp.zeros((q_rows, nh * 256), jnp.bfloat16)
+            lse_out[...] = jnp.full((8, rows), -jnp.inf, jnp.float32)
+
+        @pl.when(tile_count > 0)
+        def active_block():
+            masks[...] = compact[...]
+            transfer(0, tile_ids[0], last, wait=False)
+            heads_flat, lse_1d = _attend_block(
+                query,
+                None,
+                masks,
+                pos,
+                tile_count,
+                last <= FULL_PREFIX,
+                load_tile,
+                _KV,
+                scale_ref[0, :],
+                scale_ref[1, :],
+                maximum,
+                mass,
+                acc,
+                return_lse=True,
+                dcp_rank=own_rank,
+                dcp_world=dcp_world,
+            )
+            out[...] = heads_flat
+            lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
 
     head_spec = pl.BlockSpec((1, nh, q_rows, 256), lambda b, *_: (b, 0, 0, 0))
     raw_out, raw_lse = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
-            grid=(batch if aligned else jnp.sum(plan.count > 0),),
+            grid=(batch,),
             in_specs=[
                 page_spec,
                 tile_spec,
@@ -1007,10 +1011,10 @@ def _attention_dcp(
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",), vmem_limit_bytes=_VMEM_BYTES
+            dimension_semantics=("parallel",), vmem_limit_bytes=_VMEM_BYTES
         ),
         out_shape=(
-            jax.ShapeDtypeStruct((batch * q_rows, nh * 256), jnp.float32),
+            jax.ShapeDtypeStruct((batch * q_rows, nh * 256), jnp.bfloat16),
             jax.ShapeDtypeStruct((batch * 8, rows), jnp.float32),
         ),
         name="qsa_tp8_dcp_prefill",
@@ -1036,10 +1040,10 @@ def _attention_dcp(
 
 
 def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
-    """Scheduled DCP-2 prefill returning (out_f32 [T, H, 256], lse_f32 [T, H])."""
+    """Scheduled DCP-2 prefill returning (out_bf16 [T, H, 256], lse_f32 [T, H])."""
     if tokens <= 256:
         q_rows = 128
-    elif tokens >= 1024 and tokens % 512 == 0:
+    elif tokens > 1024 and tokens % 512 == 0:
         q_rows = 512
     else:
         q_rows = 256
@@ -1091,7 +1095,7 @@ def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
             pl.cdiv(offsets[-1], width),
             run,
             (
-                jnp.zeros((tokens, nh * 2, 128), jnp.float32),
+                jnp.zeros((tokens, nh * 2, 128), jnp.bfloat16),
                 jnp.full((tokens, 1, 128), -jnp.inf, jnp.float32),
             ),
         )
@@ -1106,7 +1110,7 @@ def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
             out_blk, lse_blk = attend(aligned_plan, aligned=True)
             live = jnp.arange(tokens, dtype=jnp.int32) < starts[-1]
             return (
-                jnp.where(live[:, None, None], out_blk, 0.0),
+                jnp.where(live[:, None, None], out_blk, jnp.bfloat16(0.0)),
                 jnp.where(live[:, None], lse_blk, -jnp.inf),
             )
 
@@ -1126,11 +1130,11 @@ def _scheduled_prefill(
 ):
     """Handle history, partial blocks and compact KV traversal."""
     # Short prefill buckets would otherwise compute a full 256 rows for
-    # every small fragment. Keep a 512-row query block on >=1K 512-aligned
-    # steps to halve paged Main-KV HBM reads across long-context prefixes.
+    # every small fragment. Keep <=1024-token buckets on 256-row query blocks
+    # and use 512-row query blocks above 1024 to halve Main-KV HBM reads.
     if tokens <= 256:
         q_rows = 128
-    elif tokens >= 1024 and tokens % 512 == 0:
+    elif tokens > 1024 and tokens % 512 == 0:
         q_rows = 512
     else:
         q_rows = 256
@@ -1240,7 +1244,7 @@ def qsa_prefill(
             )
         if not tokens:
             return (
-                jnp.zeros((0, nh, 256), jnp.float32),
+                jnp.zeros((0, nh, 256), jnp.bfloat16),
                 jnp.full((0, nh), -jnp.inf, jnp.float32),
                 cache,
             )

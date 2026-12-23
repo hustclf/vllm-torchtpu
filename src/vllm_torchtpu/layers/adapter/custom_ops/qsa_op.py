@@ -575,7 +575,7 @@ def _tp8_dcp_ops():
             (tokens, token_topk + compress_ratio - 1) if return_selected else (0, 0)
         )
         return (
-            q_pair.new_empty((tokens, nh, dim), dtype=torch.float32),
+            q_pair.new_empty((tokens, nh, dim), dtype=torch.bfloat16),
             q_pair.new_empty((tokens, nh), dtype=torch.float32),
             lengths.new_empty(sel_shape, dtype=torch.int32),
         )
