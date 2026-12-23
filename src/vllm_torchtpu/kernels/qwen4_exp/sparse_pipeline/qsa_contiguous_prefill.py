@@ -56,27 +56,17 @@ def _attend_block(
 
     def step(slot, _, *, dense, first=False):
         tile, key, value = load_tile(slot, dense)
-        if dense:
-            visible = tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
-        else:
+        visible = tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
+
+        if not dense:
             shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
             parts = kv_rows // 128
             signs = jnp.concatenate(
                 [masks[0, parts * tile + i, :][None, :] << shift for i in range(parts)],
                 axis=0,
             )
-
-            def edge_visible():
-                # A prefix hit can put the 2K boundary inside this Q block.
-                causal = (
-                    tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
-                )
-                return causal & ((positions < FULL_PREFIX) | (signs < 0))
-
-            interior = ((tile + 1) * kv_rows <= start_position) & (
-                start_position >= FULL_PREFIX
-            )
-            visible = lax.cond(interior, lambda: signs < 0, edge_visible)
+            # A prefix hit can put the 2K boundary inside this Q block.
+            visible &= (positions < FULL_PREFIX) | (signs < 0)
         score = jnp.dot(key, queries.T, preferred_element_type=jnp.float32)
         if not dense:
             # The three heads share one mask. Form its additive bias once.

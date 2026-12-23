@@ -297,13 +297,8 @@ def _attention(
             v = buf[i % 2, 1].reshape(_KV, 256).astype(jnp.bfloat16)
             # Unwritten FP8 bytes can be NaNs. Masking the score alone
             # would still allow 0 * NaN into the PV accumulator.
-            def mask_tail():
-                live = jnp.arange(_KV)[:, None] + tile * _KV < limit
-                return jnp.where(live, k, 0), jnp.where(live, v, 0).T
-
-            return lax.cond(
-                (tile + 1) * _KV <= limit, lambda: (k, v.T), mask_tail
-            )
+            live = jnp.arange(_KV)[:, None] + tile * _KV < limit
+            return jnp.where(live, k, 0), jnp.where(live, v, 0).T
 
         # Load each request's dense prefix once and reuse it in causal
         # order. A page consists of independent FP8 K and V planes.
