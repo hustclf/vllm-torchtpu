@@ -2041,3 +2041,113 @@ def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu(monkeypatch):
         )
         np.testing.assert_array_equal(np.asarray(got_sel), np.asarray(ref_sel))
         np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 2048, 3072, 4096, 8192],
+)
+def test_tp8_qsa_tpu7x_aot_compile_all_c32_buckets_cpu(tokens):
+    """Run real offline TPU v7x (`tpu7x:2x2x1`, 8 TensorCores, 61.57 GiB pool)
+    XLA + Mosaic AOT compilation on CPU across all 17 c32 serving buckets for
+    `tp8_qsa_step`, `tp8_qsa_token_select_step`, and `tp8_qsa_token_attend_step`."""
+    import importlib.util
+
+    if importlib.util.find_spec("libtpu") is None:
+        pytest.skip("libtpu not installed in this Python environment")
+
+    from jax.experimental import topologies
+
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
+
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
+    mesh8 = jax.sharding.Mesh(topo.devices, ("tp",))
+    dev0 = topo.devices[0]
+    st = jax.ShapeDtypeStruct
+    fp8, bf16, f32, i32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32, jnp.int32
+    reqs, cols = 32, 515
+    pool_st = st((117438, 512, 1, 4, 256), fp8)
+    scales = (
+        st((1536,), f32),
+        st((256,), f32),
+        st((256,), f32),
+        st((640,), f32),
+        st((2560,), f32),
+    )
+    args = (
+        st((tokens, 2560), bf16),
+        st((2560, 1536), fp8),
+        st((2560, 256), fp8),
+        st((2560, 256), fp8),
+        st((2560, 640), fp8),
+        st((768, 2560), fp8),
+        st((256,), bf16),
+        st((256,), bf16),
+        st((128,), bf16),
+        st((128,), bf16),
+        st((tokens,), i32),
+        st((262144, 128), bf16),
+        pool_st,
+        st((reqs + 1,), i32),
+        st((reqs,), i32),
+        st((reqs,), i32),
+        st((reqs * cols,), i32),
+        st((reqs * cols,), i32),
+        *scales,
+    )
+    with jax.default_device(dev0), jax.sharding.use_mesh(mesh8):
+        c_step = (
+            jax.jit(
+                partial(
+                    serving.tp8_qsa_step,
+                    max_query_len=4,
+                    main_slot=1,
+                    compressed_slot=3,
+                ),
+                donate_argnums=(12,),
+            )
+            .lower(*args)
+            .compile()
+        )
+        assert c_step is not None
+        if tokens >= 64:
+            sel_args = (*args[:5], *args[6:18], st((1,), i32), *scales[:4])
+            c_sel = (
+                jax.jit(
+                    partial(
+                        serving.tp8_qsa_token_select_step,
+                        shard_size=8,
+                        max_query_len=4,
+                        main_slot=1,
+                        compressed_slot=3,
+                    ),
+                    donate_argnums=(11,),
+                )
+                .lower(*sel_args)
+                .compile()
+            )
+            att_args = (
+                st((tokens, 3, 256), bf16),
+                st((tokens, 3, 256), bf16),
+                st((tokens, 512), i32),
+                st((tokens,), i32),
+                st((tokens,), i32),
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs * cols,), i32),
+                pool_st,
+                st((768, 2560), fp8),
+                scales[4],
+            )
+            c_att = (
+                jax.jit(
+                    partial(
+                        serving.tp8_qsa_token_attend_step,
+                        max_query_len=4,
+                        main_slot=1,
+                    )
+                )
+                .lower(*att_args)
+                .compile()
+            )
+            assert c_sel is not None and c_att is not None

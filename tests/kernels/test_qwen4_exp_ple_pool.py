@@ -999,3 +999,51 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
         / (np.linalg.norm(out_new_f) * np.linalg.norm(out_srv_f))
     )
     assert cos >= 0.99995, cos
+
+
+@pytest.mark.parametrize("tokens", [4, 8, 16, 24, 32, 48, 64, 96, 128])
+def test_pooled_ple_uniform_tpu7x_aot_compile_all_buckets_cpu(tokens):
+    """Run real offline TPU v7x (`tpu7x:2x2x1`) XLA + Mosaic + 32.00 MiB scoped-VMEM
+    AOT compilation on CPU across all c32 whole-step buckets `b4..b128` so any
+    BF16 `(16, 128)` alignment error (`E2003`) or VMEM overflow fails on CPU."""
+    import importlib.util
+
+    if importlib.util.find_spec("libtpu") is None:
+        pytest.skip("libtpu not installed in this Python environment")
+
+    from jax.experimental import topologies
+
+    from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
+
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
+    dev0 = topo.devices[0]
+    st = jax.ShapeDtypeStruct
+    rows, channels, streams = 32, 10240, 4
+    with jax.default_device(dev0):
+        compiled = (
+            jax.jit(
+                functools.partial(
+                    pooled_ple_uniform, eps=1e-6, dilation=3, state_len=9
+                ),
+                donate_argnums=(0, 8),
+            )
+            .lower(
+                st((tokens, channels), jnp.bfloat16),
+                st((tokens, channels), jnp.bfloat16),
+                st((tokens, streams), jnp.float32),
+                st((tokens, channels // streams), jnp.bfloat16),
+                st((channels,), jnp.bfloat16),
+                st((channels,), jnp.bfloat16),
+                st((channels,), jnp.bfloat16),
+                st((channels, 4), jnp.bfloat16),
+                st((128, 512, 1, 4, 256), jnp.float8_e4m3fn),
+                st((rows + 1,), jnp.int32),
+                st((rows,), jnp.int32),
+                st((rows,), jnp.bool_),
+                st((rows,), jnp.int32),
+                st((rows, 4), jnp.int32),
+                st((rows,), jnp.bool_),
+            )
+            .compile()
+        )
+    assert compiled is not None

@@ -623,7 +623,9 @@ def pooled_ple_uniform(
         h_copy = pltpu.make_async_copy(h_hbm, h_ref, io_sems.at[0])
         out_copy = pltpu.make_async_copy(h_ref, out_hbm, io_sems.at[1])
         h_copy.start()
-        t_tile = 8 if token_count % 8 == 0 else token_count
+        # TPU v7x BF16 2D VMEM buffers tile as (16, 128)(2, 1), so any dynamic
+        # row offset in @pl.loop must step by a multiple of 16 rows.
+        t_tile = 16 if token_count % 16 == 0 else token_count
 
         def gate_tile(t_slice):
             v = v_ref[t_slice, :]
@@ -676,25 +678,17 @@ def pooled_ple_uniform(
             conv_v[t] = jnp.where(live, conv, jnp.zeros_like(conv))
 
         def residual():
-            r_step = 8 if g.step_rows % 8 == 0 else g.step_rows
-            epilogue_lanes = r_step * g.lanes
             local_iota = jax.lax.broadcasted_iota(jnp.int32, (t_tile, 1), 0)
 
             def residual_tile(t0, t_slice):
                 kept = jnp.zeros((t_tile, 1), jnp.bool_)
                 for k in range(t_tile):
                     kept = kept | ((local_iota == k) & (flags_r[0, t0 + k] != 0))
-
-                @pl.loop(0, g.step_rows // r_step)
-                def _(blk):
-                    r0 = pl.multiple_of(blk * r_step, r_step)
-                    lane = pl.multiple_of(blk * epilogue_lanes, epilogue_lanes)
-                    cols = pl.ds(lane, epilogue_lanes)
-                    c_tile = (
-                        conv_v[t_slice, :, :]
-                        if r_step == g.step_rows
-                        else conv_v[t_slice, pl.ds(r0, r_step), :]
-                    )
+                for r0 in range(0, g.step_rows, 16):
+                    r_cnt = min(16, g.step_rows - r0)
+                    epilogue_lanes = r_cnt * g.lanes
+                    cols = pl.ds(r0 * g.lanes, epilogue_lanes)
+                    c_tile = conv_v[t_slice, pl.ds(r0, r_cnt), :]
                     added = gated_ref[t_slice, cols].astype(
                         jnp.float32
                     ) + c_tile.reshape(t_tile, epilogue_lanes).astype(jnp.float32)
