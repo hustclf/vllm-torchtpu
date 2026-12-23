@@ -297,8 +297,13 @@ def _attention(
             v = buf[i % 2, 1].reshape(_KV, 256).astype(jnp.bfloat16)
             # Unwritten FP8 bytes can be NaNs. Masking the score alone
             # would still allow 0 * NaN into the PV accumulator.
-            live = jnp.arange(_KV)[:, None] + tile * _KV < limit
-            return jnp.where(live, k, 0), jnp.where(live, v, 0).T
+            def mask_tail():
+                live = jnp.arange(_KV)[:, None] + tile * _KV < limit
+                return jnp.where(live, k, 0), jnp.where(live, v, 0).T
+
+            return lax.cond(
+                (tile + 1) * _KV <= limit, lambda: (k, v.T), mask_tail
+            )
 
         # Load each request's dense prefix once and reuse it in causal
         # order. A page consists of independent FP8 K and V planes.
@@ -803,8 +808,14 @@ def _scheduled_prefill(
 ):
     """Handle history, partial blocks and compact KV traversal."""
     # Short prefill buckets would otherwise compute a full 256 rows for
-    # every small fragment. Keep the larger tile for long contiguous spans.
-    q_rows = 128 if tokens <= 256 else 256
+    # every small fragment. Keep a 512-row query block on >=1K 512-aligned
+    # steps to halve paged Main-KV HBM reads across long-context prefixes.
+    if tokens <= 256:
+        q_rows = 128
+    elif tokens >= 1024 and tokens % 512 == 0:
+        q_rows = 512
+    else:
+        q_rows = 256
     attend = partial(attend, q_rows=q_rows)
     segments = _segments(starts, context, mask_max_len, q_rows)
     offsets = segments[-1]
