@@ -50,14 +50,17 @@ from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_state_of
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.core.mamba_tail_fold import prefill_checkpoint_targets
 from vllm_torchtpu.kernels.qwen4_exp.hc_prefill_policy import HcPrefillMode
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadata,
+    mamba_ckpt_of,
+    mamba_state_of,
+)
 from vllm_torchtpu.logger import init_logger
 
 from . import sequence_parallel as sp
@@ -527,6 +530,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     decode_token_shard=(
                         not sequence_parallel and self.self_attn.decode_token_shard
                     ),
+                    return_selected=False,
                     **unprojected,
                 )[0]
             if exit_all_to_all:
@@ -985,7 +989,9 @@ class Qwen4ExpBackbone(nn.Module):
         if self.host_ple_index is None:
             return None
         if not envs.VLLM_TPU_MK_HOST_PLE:
-            raise AssertionError("segments need the PLE table on HBM (or VLLM_TPU_MK_HOST_PLE=1)")
+            raise AssertionError(
+                "segments need the PLE table on HBM (or VLLM_TPU_MK_HOST_PLE=1)"
+            )
         ple = cast(Qwen4ExpDecoderLayer, self.layers[self.host_ple_index]).ple
         assert ple is not None
         return ple.lookup_for_model(
@@ -1149,8 +1155,15 @@ class Qwen4ExpBackbone(nn.Module):
         head_set = getattr(segment_call, "mk_head_set", None)
         merged = (
             self._merged_head_embed(
-                input_ids, ids64, query_start_loc, ngram_context,
-                [g for h, g in enumerate(head_groups) if head_set is None or h in head_set],
+                input_ids,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                [
+                    g
+                    for h, g in enumerate(head_groups)
+                    if head_set is None or h in head_set
+                ],
                 reduce=getattr(segment_call, "head_embed_reduce", None),
             )
             if head_groups
@@ -1183,7 +1196,12 @@ class Qwen4ExpBackbone(nn.Module):
                         )
                     continue
                 hidden = layers[group[0]].apply_ple(
-                    hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
+                    hidden,
+                    ids64,
+                    query_start_loc,
+                    ngram_context,
+                    state_slots,
+                    context_lens,
                     ple_raw if group[0] == self.host_ple_index else None,
                     ple_combined_raw=combined.get(group[0]),
                     uniform_verify=True,
@@ -1286,7 +1304,11 @@ class Qwen4ExpBackbone(nn.Module):
         ids64 = input_ids.to(torch.int64)
         positions64 = positions.to(torch.int64)
         merged = self._merged_head_embed(
-            input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups,
+            input_ids,
+            ids64,
+            query_start_loc,
+            ngram_context,
+            segment_call.head_groups,
             reduce=getattr(segment_call, "head_embed_reduce", None),
         )
         combined = {} if merged is None else merged[1]
@@ -1299,14 +1321,22 @@ class Qwen4ExpBackbone(nn.Module):
         blocks = whole.prep(hidden) if whole.prep is not None else None
         for h, group in enumerate(segment_call.head_groups):
             hidden = layers[group[0]].apply_ple(
-                hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
+                hidden,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
                 uniform_verify=True,
             )
             hidden = segment_call.head(h, hidden, None if blocks is None else blocks[h])
         hidden = whole(
-            hidden, positions, query_start_loc, context_lens,
+            hidden,
+            positions,
+            query_start_loc,
+            context_lens,
             None if blocks is None else blocks[-1],
         )
         if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
@@ -1316,7 +1346,9 @@ class Qwen4ExpBackbone(nn.Module):
                 return mixed, hidden
             return mixed
         pre_last = hidden
-        qsa_layers = [i for i, layer in enumerate(layers) if layer.layer_type == "full_attention"]
+        qsa_layers = [
+            i for i, layer in enumerate(layers) if layer.layer_type == "full_attention"
+        ]
         last = layers[qsa_layers[-1]]
         metadata = QSAMetadata(
             query_start_loc,
@@ -1334,7 +1366,9 @@ class Qwen4ExpBackbone(nn.Module):
             attention = last.self_attn.attend(block, positions64, metadata)
         hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
         mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
-        if with_pre_last:  # `wholecheck` shadow: also the residual entering the last QSA layer
+        if (
+            with_pre_last
+        ):  # `wholecheck` shadow: also the residual entering the last QSA layer
             return mixed, pre_last
         if self.emit_mtp_hidden:
             return mixed, hidden
@@ -1569,7 +1603,9 @@ class Qwen4ExpWholeStepShadowModel(nn.Module):
     output and the residual entering the last QSA layer. Its own class and forward: a second
     ``Qwen4ExpWholeStepModel`` instance would share the served program's compiled graph."""
 
-    def __init__(self, *, vllm_config, prefix: str = "", backbone, segments, whole) -> None:
+    def __init__(
+        self, *, vllm_config, prefix: str = "", backbone, segments, whole
+    ) -> None:
         super().__init__()
         self.prefix = prefix
         self.backbone = backbone

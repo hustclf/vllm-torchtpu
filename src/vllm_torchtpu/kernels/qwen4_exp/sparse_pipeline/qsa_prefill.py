@@ -41,17 +41,23 @@ class _Schedule(NamedTuple):
     stage: jax.Array
 
 
-def _segments(starts, context, mask_max_len, q_rows=_Q):
+def _segments(starts, context, mask_max_len, q_rows=_Q, *, split_mask=True):
     """Split only when the KV traversal changes. A block may straddle 2K."""
     sizes = jnp.diff(starts)
-    cut = jnp.clip(mask_max_len - context, 0, sizes)
+    cut = (
+        jnp.clip(mask_max_len - context, 0, sizes)
+        if split_mask
+        else jnp.zeros_like(sizes)
+    )
     ends = jnp.stack((cut, sizes), axis=1)
     begins = jnp.stack((jnp.zeros_like(cut), cut), axis=1)
     offsets = jnp.cumsum(pl.cdiv((ends - begins).reshape(-1), q_rows))
     return begins.reshape(-1), ends.reshape(-1), offsets
 
 
-def _schedule(starts, context, segments, mask_max_len, block, q_rows=_Q):
+def _schedule(
+    starts, context, segments, mask_max_len, block, q_rows=_Q, *, split_mask=True
+):
     """Map a window of query blocks back to requests, skipping empty spans."""
     begins, ends, offsets = segments
     segment = jnp.minimum(
@@ -64,10 +70,16 @@ def _schedule(starts, context, segments, mask_max_len, block, q_rows=_Q):
     position = context[request] + local
     # A new request replaces the previous resident KV. The first block of
     # each launch also has to stage KV when a request spans two launches.
-    stage = jnp.where(
-        ((local == 0) | (block == block[0])) & (position < mask_max_len) & (count > 0),
-        jnp.minimum(context[request] + jnp.diff(starts)[request], mask_max_len),
-        0,
+    stage = (
+        jnp.where(
+            ((local == 0) | (block == block[0]))
+            & (position < mask_max_len)
+            & (count > 0),
+            jnp.minimum(context[request] + jnp.diff(starts)[request], mask_max_len),
+            0,
+        )
+        if split_mask
+        else jnp.zeros_like(position)
     )
     return _Schedule(request, starts[request] + local, count, position, stage)
 
@@ -798,6 +810,317 @@ def _stream_prefill(
     )
 
 
+def _attention_dcp(
+    q,
+    blocks,
+    table,
+    cache,
+    plan,
+    *,
+    dcp,
+    aligned,
+    q_rows,
+    main_slot,
+    k_scale,
+    v_scale,
+):
+    """DCP-2 owned-page prefill returning (out_f32 [B*Q, H, 256], lse [B*Q, H])."""
+    rank_arr, dcp_world = dcp
+    if dcp_world != 2:
+        raise ValueError("TP8 QSA prefill DCP supports dcp_world=2 only")
+    nh = q.shape[1]
+    batch = len(plan.count)
+    size = page_size(cache)
+    if size != _KV:
+        raise ValueError(f"TP8 QSA DCP prefill expects {_KV}-row pages, got {size}")
+    rank0 = jnp.asarray(rank_arr, jnp.int32).reshape(())
+    rank_1d = jnp.asarray(rank_arr, jnp.int32).reshape(1)
+    local_ntiles = table.shape[1]
+    words_per_tile = _KV // 128
+    live_words = local_ntiles * words_per_tile
+    words = pl.cdiv(live_words, 8) * 8
+    component = key_component(main_slot)
+    rows = nh * q_rows
+    scales = jnp.broadcast_to(_scales(k_scale, v_scale)[:, None], (2, rows))
+
+    def align(x, fill=0):
+        if aligned:
+            return x
+        return _gather_aligned_blocks(x, plan.first, plan.count, q_rows, fill)
+
+    def heads(x):
+        return align(x).reshape(batch, q_rows, nh, 256).transpose(0, 2, 1, 3)
+
+    end = plan.position + plan.count
+    lengths = plan.position[:, None] + jnp.arange(1, q_rows + 1)
+    lengths = jnp.where(
+        (lengths <= end[:, None]) & (end[:, None] > FULL_PREFIX), lengths, 0
+    ).reshape(-1)
+
+    def selection():
+        ids = align(blocks, -1)
+        ids = jnp.where(ids < lengths[:, None] // 4, ids, -1)
+        return _selection_bitset(
+            ids,
+            lengths,
+            ratio=4,
+            groups=local_ntiles * dcp_world * size // 4,
+            words=words,
+            query_block=q_rows,
+            width=q_rows,
+            owned=(rank0, dcp_world, words_per_tile, live_words),
+            ranged=None,
+            shift_owned=True,
+        )
+
+    bits = lax.cond(
+        jnp.any((end > FULL_PREFIX) & (plan.count > 0)),
+        selection,
+        lambda: jnp.zeros((batch, words, q_rows), jnp.int32),
+    )
+    active_sparse = jnp.any(
+        bits[:, :live_words, :].reshape(batch, local_ntiles, -1) != 0, axis=-1
+    )
+    tile_starts = (jnp.arange(local_ntiles, dtype=jnp.int32) * dcp_world + rank0) * _KV
+    active_dense = (plan.position[:, None] < FULL_PREFIX) & (
+        tile_starts[None, :] < jnp.minimum(end[:, None], FULL_PREFIX)
+    )
+    active = (active_sparse | active_dense) & (plan.count[:, None] > 0)
+    counts = jnp.sum(active, axis=1, dtype=jnp.int32)
+
+    def scalar_rows(x):
+        n = x.shape[1]
+        w = max(128, 1 << (n - 1).bit_length()) if n < 1024 else pl.cdiv(n, 1024) * 1024
+        return jnp.pad(x, ((0, 0), (0, w - n))).reshape(-1), pl.BlockSpec(
+            (w,), lambda b, *_: (b,), memory_space=pltpu.SMEM
+        )
+
+    tiles, tile_spec = scalar_rows(_compact_active(active))
+    pages, page_spec = scalar_rows(table[plan.request])
+
+    def kernel(
+        positions,
+        ends,
+        sizes,
+        dcp_rank_ref,
+        page,
+        tile_ids,
+        query,
+        compact,
+        pool,
+        scale_ref,
+        out,
+        lse_out,
+        buf,
+        sem,
+        maximum,
+        mass,
+        acc,
+        masks,
+    ):
+        b = pl.program_id(0)
+        pos = positions[b]
+        last = ends[b]
+        tile_count = sizes[b]
+        own_rank = dcp_rank_ref[0]
+        masks[...] = compact[...]
+
+        def transfer(slot, tile, limit, *, wait):
+            max_col = jnp.maximum(limit - 1, 0) // (dcp_world * size)
+            p = jnp.minimum(tile, max_col)
+            for side in range(2):
+                dma = pltpu.make_async_copy(
+                    pool.at[page[p], component + side, pl.ds(0, _KV // 4)],
+                    buf.at[slot, side, pl.ds(0, _KV // 4)],
+                    sem.at[slot, side],
+                )
+                if wait:
+                    dma.wait()
+                else:
+                    dma.start()
+
+        @pl.when(tile_count > 0)
+        def first_tile():
+            transfer(0, tile_ids[0], last, wait=False)
+
+        def load_tile(i, dense):
+            del dense
+            tile = tile_ids[i]
+
+            @pl.when(i + 1 < tile_count)
+            def prefetch():
+                transfer((i + 1) % 2, tile_ids[i + 1], last, wait=False)
+
+            transfer(i % 2, tile, last, wait=True)
+            k = buf[i % 2, 0].reshape(_KV, 256).astype(jnp.bfloat16)
+            v = buf[i % 2, 1].reshape(_KV, 256).astype(jnp.bfloat16)
+            g_start = (tile * dcp_world + own_rank) * _KV
+            live = jnp.arange(_KV)[:, None] + g_start < last
+            return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
+
+        heads_f32, lse_1d = _attend_block(
+            query,
+            None,
+            masks,
+            pos,
+            tile_count,
+            last <= FULL_PREFIX,
+            load_tile,
+            _KV,
+            scale_ref[0, :],
+            scale_ref[1, :],
+            maximum,
+            mass,
+            acc,
+            return_lse=True,
+            dcp_rank=own_rank,
+            dcp_world=dcp_world,
+        )
+        out[...] = heads_f32.reshape(q_rows, nh * 256)
+        lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
+
+    head_spec = pl.BlockSpec((1, nh, q_rows, 256), lambda b, *_: (b, 0, 0, 0))
+    raw_out, raw_lse = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(batch if aligned else jnp.sum(plan.count > 0),),
+            in_specs=[
+                page_spec,
+                tile_spec,
+                head_spec,
+                pl.BlockSpec((1, words, q_rows), lambda b, *_: (b, 0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(scales.shape, lambda *_: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((q_rows, nh * 256), lambda b, *_: (b, 0)),
+                pl.BlockSpec((8, rows), lambda b, *_: (b, 0)),
+            ),
+            scratch_shapes=[
+                pltpu.VMEM((2, 2, _KV // 4, 4, 256), cache.dtype),
+                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.VMEM((rows,), jnp.float32),
+                pltpu.VMEM((rows,), jnp.float32),
+                pltpu.VMEM((256, rows), jnp.float32),
+                pltpu.VMEM((1, words, q_rows), jnp.int32),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",), vmem_limit_bytes=_VMEM_BYTES
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((batch * q_rows, nh * 256), jnp.float32),
+            jax.ShapeDtypeStruct((batch * 8, rows), jnp.float32),
+        ),
+        name="qsa_tp8_dcp_prefill",
+    )(
+        plan.position,
+        end,
+        jnp.where(plan.count > 0, counts, 0),
+        rank_1d,
+        pages,
+        tiles,
+        heads(q),
+        bits,
+        cache.reshape(len(cache), 4, size // 4, 4, 256),
+        scales,
+    )
+    lse = (
+        raw_lse[::8]
+        .reshape(batch, nh, q_rows)
+        .transpose(0, 2, 1)
+        .reshape(batch * q_rows, nh)
+    )
+    return raw_out.reshape(batch * q_rows, nh, 256), lse
+
+
+def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
+    """Scheduled DCP-2 prefill returning (out_f32 [T, H, 256], lse_f32 [T, H])."""
+    if tokens <= 256:
+        q_rows = 128
+    elif tokens >= 1024 and tokens % 512 == 0:
+        q_rows = 512
+    else:
+        q_rows = 256
+    attend = partial(attend, q_rows=q_rows)
+    segments = _segments(starts, context, mask_max_len, q_rows, split_mask=False)
+    offsets = segments[-1]
+    schedule = partial(
+        _schedule,
+        starts,
+        context,
+        segments,
+        mask_max_len,
+        q_rows=q_rows,
+        split_mask=False,
+    )
+
+    def packed():
+        width = pl.cdiv(tokens, q_rows) + 4
+        lanes = jnp.arange(width, dtype=jnp.int32)
+
+        def run(i, state):
+            out_acc, lse_acc = state
+            plan = schedule(lanes + i * width)
+            out_blk, lse_blk = attend(plan, aligned=False)
+            lse_pad = jnp.pad(
+                lse_blk, ((0, 0), (0, 128 - nh)), constant_values=-jnp.inf
+            ).reshape(-1, 1, 128)
+            dst = jnp.minimum(plan.first, tokens)
+            next_out = copy_row_segments(
+                out_blk.reshape(-1, nh * 2, 128),
+                out_acc,
+                lanes * q_rows,
+                dst,
+                plan.count,
+                max_length=q_rows,
+            )
+            next_lse = copy_row_segments(
+                lse_pad,
+                lse_acc,
+                lanes * q_rows,
+                dst,
+                plan.count,
+                max_length=q_rows,
+            )
+            return next_out, next_lse
+
+        out_res, lse_res = lax.fori_loop(
+            0,
+            pl.cdiv(offsets[-1], width),
+            run,
+            (
+                jnp.zeros((tokens, nh * 2, 128), jnp.float32),
+                jnp.full((tokens, 1, 128), -jnp.inf, jnp.float32),
+            ),
+        )
+        return out_res.reshape(tokens, nh, 256), lse_res[:, 0, :nh]
+
+    if tokens % q_rows == 0:
+        num_blocks = tokens // q_rows
+        block_ids = jnp.arange(num_blocks, dtype=jnp.int32)
+        aligned_plan = schedule(block_ids)
+
+        def aligned():
+            out_blk, lse_blk = attend(aligned_plan, aligned=True)
+            live = jnp.arange(tokens, dtype=jnp.int32) < starts[-1]
+            return (
+                jnp.where(live[:, None, None], out_blk, 0.0),
+                jnp.where(live[:, None], lse_blk, -jnp.inf),
+            )
+
+        in_place = (
+            (starts[0] == 0)
+            & (offsets[-1] <= num_blocks)
+            & jnp.all(
+                (aligned_plan.count == 0) | (aligned_plan.first == block_ids * q_rows)
+            )
+        )
+        return lax.cond(in_place, aligned, packed)
+    return packed()
+
+
 def _scheduled_prefill(
     starts, context, tokens, mask_max_len, attend, w_o, output_scale=None
 ):
@@ -863,8 +1186,7 @@ def _scheduled_prefill(
             (starts[0] == 0)
             & (offsets[-1] <= num_blocks)
             & jnp.all(
-                (aligned_plan.count == 0)
-                | (aligned_plan.first == block_ids * q_rows)
+                (aligned_plan.count == 0) | (aligned_plan.first == block_ids * q_rows)
             )
         )
         return lax.cond(in_place, aligned, packed)
@@ -873,29 +1195,72 @@ def _scheduled_prefill(
 
 def qsa_prefill(
     q: jax.Array,
-    gate: jax.Array,
+    gate: jax.Array | None,
     blocks: jax.Array,
     starts: jax.Array,
     context: jax.Array,
     main_table: jax.Array,
     cache: jax.Array,
-    w_o: jax.Array,
+    w_o: jax.Array | None = None,
     *,
     output_scale: jax.Array | None = None,
     mask_max_len: int = MASK_LIMIT,
     main_slot: int = -1,
     k_scale: float | jax.Array = 1.0,
     v_scale: float | jax.Array = 1.0,
-) -> tuple[jax.Array, jax.Array]:
+    dcp: tuple[jax.Array, int] | None = None,
+    return_lse: bool = False,
+):
     """Return local BF16 projection partials in token order and the unchanged pool.
 
-    starts delimits packed requests. context counts their cached tokens before
-    this step. The mask limit bounds the resident KV prefix.
+    With ``dcp=(dcp_rank, 2)`` and ``return_lse=True``, returns
+    ``(out_f32 [T, H, 256], lse_f32 [T, H], cache)`` over this rank's owned pages.
     """
     tokens, requests = len(q), len(context)
     if not FULL_PREFIX <= mask_max_len <= MASK_LIMIT:
         raise ValueError("Expected 2048 <= mask_max_len <= 8192")
-    valid_wo = (
+    if dcp is not None or return_lse:
+        if dcp is None or not return_lse:
+            raise ValueError("TP8 QSA prefill requires both dcp and return_lse")
+        nh = q.shape[1] if q.ndim == 3 else 0
+        if nh not in (3, 6) or q.shape != (tokens, nh, 256) or q.dtype != jnp.bfloat16:
+            raise ValueError("Expected BF16 Q [T, 3|6, 256] for TP8 DCP prefill")
+        if (
+            not requests
+            or starts.shape != (requests + 1,)
+            or context.ndim != 1
+            or blocks.shape != (tokens, 512)
+            or main_table.ndim != 2
+            or main_table.shape[0] != requests
+            or not main_table.shape[1]
+            or any(x.dtype != jnp.int32 for x in (starts, context, main_table, blocks))
+        ):
+            raise ValueError(
+                "Expected int32 starts, context, per-request pages and block IDs"
+            )
+        if not tokens:
+            return (
+                jnp.zeros((0, nh, 256), jnp.float32),
+                jnp.full((0, nh), -jnp.inf, jnp.float32),
+                cache,
+            )
+        attend_dcp = partial(
+            _attention_dcp,
+            q,
+            blocks,
+            main_table,
+            cache,
+            dcp=dcp,
+            main_slot=main_slot,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+        out_f32, lse_f32 = _scheduled_prefill_dcp(
+            starts, context, tokens, mask_max_len, attend_dcp, nh
+        )
+        return out_f32, lse_f32, cache
+
+    valid_wo = w_o is not None and (
         w_o.dtype == jnp.bfloat16
         if output_scale is None
         else (
@@ -905,7 +1270,9 @@ def qsa_prefill(
         )
     )
     if (
-        q.shape != (tokens, 3, 256)
+        gate is None
+        or w_o is None
+        or q.shape != (tokens, 3, 256)
         or gate.shape != q.shape
         or w_o.shape != (768, 2560)
         or any(x.dtype != jnp.bfloat16 for x in (q, gate))

@@ -43,10 +43,13 @@ def _attend_block(
     acc,
     *,
     diagonal_first=False,
+    return_lse=False,
+    dcp_rank=None,
+    dcp_world=1,
 ):
-    """Online softmax for three heads over resident or paged KV tiles."""
-    q_rows = q.shape[-2]
-    rows = 3 * q_rows
+    """Online softmax for local or DCP-gathered heads over resident or paged KV."""
+    nh, q_rows = q.shape[-3], q.shape[-2]
+    rows = nh * q_rows
     queries = q[...].reshape(rows, 256)
     if not diagonal_first:
         maximum[...] = jnp.full(maximum.shape, -jnp.inf, jnp.float32)
@@ -56,7 +59,8 @@ def _attend_block(
 
     def step(slot, _, *, dense, first=False):
         tile, key, value = load_tile(slot, dense)
-        visible = tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
+        global_tile = tile * dcp_world + dcp_rank if dcp_world > 1 else tile
+        visible = global_tile * kv_rows + jnp.arange(kv_rows)[:, None] <= positions
 
         if not dense:
             shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
@@ -69,19 +73,23 @@ def _attend_block(
             visible &= (positions < FULL_PREFIX) | (signs < 0)
         score = jnp.dot(key, queries.T, preferred_element_type=jnp.float32)
         if not dense:
-            # The three heads share one mask. Form its additive bias once.
+            # All local heads share one mask. Form its additive bias once.
             bias = jnp.where(visible, 0.0, -jnp.inf)
-            score = score * scale + jnp.concatenate((bias, bias, bias), axis=1)
+            score = score * scale + jnp.concatenate([bias] * nh, axis=1)
         else:
             score *= scale
             if first or not diagonal_first:
-                keep = jnp.concatenate((visible, visible, visible), axis=1)
+                keep = jnp.concatenate([visible] * nh, axis=1)
                 score = jnp.where(keep, score, -jnp.inf)
         high = jnp.max(score, axis=0)
         if not first:
             high = jnp.maximum(maximum[...], high)
-        # A masked tile may have no selected groups for a query.
-        safe = high if dense else jnp.where(jnp.isneginf(high), 0.0, high)
+        # A masked or unowned DCP tile may have no visible keys for a query.
+        safe = (
+            high
+            if (dense and dcp_world == 1)
+            else jnp.where(jnp.isneginf(high), 0.0, high)
+        )
         prob = jnp.exp2(score - safe[None, :])
         weighted = jnp.dot(
             value, prob.astype(jnp.bfloat16), preferred_element_type=jnp.float32
@@ -110,11 +118,25 @@ def _attend_block(
         attend_block(dense)
     else:
         lax.cond(dense, lambda: attend_block(True), lambda: attend_block(False))
+    if return_lse:
+        has_mass = mass[...] > 0
+        safe_mass = jnp.where(has_mass, mass[...], 1.0)
+        y = jnp.where(
+            has_mass[:, None],
+            acc[...].T * (v_scale / safe_mass)[:, None],
+            0.0,
+        )
+        lse = jnp.where(
+            has_mass,
+            (maximum[...] + jnp.log2(safe_mass)) * math.log(2.0),
+            -jnp.inf,
+        )
+        return y.reshape(nh, q_rows, 256).transpose(1, 0, 2), lse
     y = acc[...].T * (v_scale / jnp.maximum(mass[...], 1e-30))[:, None]
     y = y.astype(jnp.bfloat16) * jax.nn.sigmoid(
         g[...].reshape(rows, 256).astype(jnp.float32)
     ).astype(jnp.bfloat16)
-    return y.reshape(3, q_rows, 256).transpose(1, 0, 2)
+    return y.reshape(nh, q_rows, 256).transpose(1, 0, 2)
 
 
 def qsa(

@@ -613,10 +613,14 @@ def validate_config(cfg):
         if (
             tp != 8
             or not use_unified_pool()
-            or main_kv_dcp() > 1
+            or main_kv_dcp() not in (1, 2)
+            or envs.VLLM_TPU_QSA_COMPRESSED_DCP
             or c.cache_dtype not in ("fp8", "fp8_e4m3")
         ):
-            raise ValueError("TP8 QSA needs eight ranks, a unified FP8 pool and no DCP")
+            raise ValueError(
+                "TP8 QSA needs eight ranks, a unified FP8 pool, DCP in (1, 2) "
+                "and no compressed DCP"
+            )
         # Target main-KV pages use plane-major layout under TP8 QSA prefill.
         # Only the whole-step decode megakernel (covering all target QSA layers
         # including L47) reads and writes plane-major main KV; segment-only MK
@@ -639,7 +643,9 @@ def validate_config(cfg):
     # decode_context_parallel_size stays 1, rejected above): it shards the
     # unified pool's main-KV pages, so it needs that pool and pairs of ranks.
     if main_kv_dcp() > 1 and (
-        not use_unified_pool() or p.tensor_parallel_size < 2 or p.tensor_parallel_size % 2
+        not use_unified_pool()
+        or p.tensor_parallel_size < 2
+        or p.tensor_parallel_size % 2
     ):
         raise ValueError(
             f"{MAIN_KV_DCP_ENV}=2 needs the unified pool and an even "

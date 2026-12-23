@@ -39,7 +39,14 @@ def _prepare_token_writes(
     pos = logical % size
     addr = pages * size + comp * (size // 4) + pos // 4
     first = valid & jnp.concatenate((jnp.ones(1, bool), addr[1:] != addr[:-1]))
-    (indices,) = jnp.nonzero(first, size=groups_cap, fill_value=n)
+    lanes = jnp.arange(n, dtype=jnp.int32)
+    slots = jnp.cumsum(first, dtype=jnp.int32) - 1
+    slots = jnp.where(first & (slots < groups_cap), slots, groups_cap + lanes)
+    indices = (
+        jnp.full((groups_cap + n,), n, jnp.int32)
+        .at[slots]
+        .set(lanes, unique_indices=True)[:groups_cap]
+    )
     head = jnp.minimum(indices, n - 1)
     base = jnp.where(indices < n, addr[head], -1)
     src = head[:, None] - pos[head, None] % 4 + jnp.arange(4)

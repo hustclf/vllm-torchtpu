@@ -622,9 +622,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 )
             self._tp8_op = partial(build_tp8_qsa_op(), **keywords)
             self._tp8_token_shard_op = None
-            if getattr(self, "token_shard", False) or getattr(
+            self._tp8_dcp_op = None
+            self._tp8_token_shard_dcp_op = None
+            want_token_shard = getattr(self, "token_shard", False) or getattr(
                 self, "replicated_token_shard", False
-            ):
+            )
+            if want_token_shard:
                 from vllm.distributed import get_tp_group
 
                 from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
@@ -637,12 +640,41 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 self._tp8_token_shard_op = partial(
                     build_tp8_qsa_token_shard_op(group), **keywords
                 )
+            if self.main_kv_dcp > 1:
+                if envs.VLLM_TPU_QSA_COMPRESSED_DCP:
+                    raise ValueError(
+                        "TP8 QSA prefill does not support VLLM_TPU_QSA_COMPRESSED_DCP"
+                    )
+                if pool.shape[1] != 512:
+                    raise ValueError(
+                        "TP8 QSA main-KV DCP requires 512-row pages, "
+                        f"got {pool.shape[1]}"
+                    )
+                from vllm.distributed import get_tp_group
+
+                from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
+                    build_tp8_qsa_dcp_op,
+                    build_tp8_qsa_token_shard_dcp_op,
+                )
+
+                pair = main_kv_dcp_group(self.main_kv_dcp)
+                self._tp8_dcp_op = partial(
+                    build_tp8_qsa_dcp_op(pair, self.main_kv_dcp), **keywords
+                )
+                if want_token_shard:
+                    self._tp8_token_shard_dcp_op = partial(
+                        build_tp8_qsa_token_shard_dcp_op(
+                            get_tp_group(), pair, self.main_kv_dcp
+                        ),
+                        **keywords,
+                    )
             logger.info_once(
                 "TP8 QSA prefill enabled, 3 Q heads and 1 KV head "
-                "per rank, dense FP8=%s, page size %s, token_shard=%s",
+                "per rank, dense FP8=%s, page size %s, token_shard=%s, main_kv_dcp=%s",
                 self.dense_fp8,
                 pool.shape[1],
                 self._tp8_token_shard_op is not None,
+                self.main_kv_dcp,
             )
             return
         self._op = partial(build_pooled_qsa_op(), **keywords)
@@ -1032,6 +1064,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         decode_token_shard=False,
         write_sink=True,
         output_projection=True,
+        return_selected=True,
     ):
         """Attention output and selected tokens.
 
@@ -1065,11 +1098,26 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             scales = (
                 tuple(p.weight_scale for p in projections) if self.dense_fp8 else ()
             )
-            tp8_shard_op = getattr(self, "_tp8_token_shard_op", None)
-            if token_shard and tp8_shard_op is not None:
-                op = partial(tp8_shard_op, shard_index=self.token_shard_index)
+            need_selected = bool(
+                return_selected
+                or (write_sink and getattr(self, "_selection_sink", None) is not None)
+            )
+            if self.main_kv_dcp > 1 and getattr(self, "_tp8_dcp_op", None) is not None:
+                tp8_shard_dcp_op = getattr(self, "_tp8_token_shard_dcp_op", None)
+                if token_shard and tp8_shard_dcp_op is not None:
+                    op = partial(
+                        tp8_shard_dcp_op,
+                        shard_index=self.token_shard_index,
+                        dcp_rank=self.dcp_rank,
+                    )
+                else:
+                    op = partial(self._tp8_dcp_op, dcp_rank=self.dcp_rank)
             else:
-                op = self._tp8_op
+                tp8_shard_op = getattr(self, "_tp8_token_shard_op", None)
+                if token_shard and tp8_shard_op is not None:
+                    op = partial(tp8_shard_op, shard_index=self.token_shard_index)
+                else:
+                    op = self._tp8_op
             output, selected = op(
                 hidden,
                 *weights,
@@ -1088,10 +1136,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 *scales,
                 k_scale=self._k_scale_float,
                 v_scale=self._v_scale_float,
+                return_selected=need_selected,
             )
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
-            if write_sink:
+            if write_sink and need_selected:
                 self.write_selection_sink(selected)
             return output, selected
 

@@ -671,6 +671,7 @@ def project_and_write(
     v_scale,
     max_query_len,
     scales=(None, None, None),
+    dcp=None,
 ):
     """All ranks write the same index keys and their own KV pair."""
     wk, wv, wi, nk, niq, nik = weights
@@ -701,6 +702,7 @@ def project_and_write(
         compressed_slot=compressed_slot,
         main_slot=main_slot,
         max_query_len=max_query_len,
+        dcp=dcp,
     )
     return pool, iq, req, jnp.where(valid, logical + 1, 0)
 

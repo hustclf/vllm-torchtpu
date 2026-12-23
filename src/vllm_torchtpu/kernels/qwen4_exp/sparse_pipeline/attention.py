@@ -13,11 +13,304 @@ from .kv_prefill import _smem_row_width
 from .qsa_paged_prefill import _attend
 
 
-def _physical(ids, table, groups, num_pages):
+def _physical(ids, table, groups, num_pages, dcp_world=1):
     pages = jnp.clip(
-        jnp.take_along_axis(table, ids // groups, axis=1), 0, num_pages - 1
+        jnp.take_along_axis(table, ids // (dcp_world * groups), axis=1),
+        0,
+        num_pages - 1,
     )
     return pages * (4 * groups) + ids % groups
+
+
+def _qsa_lse(
+    query,
+    gathered,
+    lengths,
+    table,
+    pool,
+    *,
+    main_slot=-1,
+    k_scale=1.0,
+    v_scale=1.0,
+    dcp=None,
+):
+    """Direct paged attention returning (out_f32 [T, H, 256], lse_f32 [T, H])."""
+    tokens = len(query)
+    if query.ndim != 3 or query.shape[1] not in (3, 6) or query.shape[2] != 256:
+        raise ValueError("TP8 QSA LSE expects three or six 256-wide query heads")
+    nh = query.shape[1]
+    if gathered.shape != (tokens, 512):
+        raise ValueError("TP8 QSA LSE expects 512 selected group IDs per row")
+    if tokens == 0:
+        return (
+            jnp.zeros((0, nh, 256), jnp.float32),
+            jnp.full((0, nh), -jnp.inf, jnp.float32),
+        )
+    groups = page_size(pool) // 4
+    component = key_component(main_slot)
+    num_pages = len(pool)
+    full = lengths[:, None] // 4
+    dcp_world = 1 if dcp is None else int(dcp[1])
+    if dcp is not None:
+        rank0 = jnp.asarray(dcp[0], jnp.int32).reshape(())
+        valid_sel = (
+            (jnp.arange(512)[None, :] < full) & (gathered >= 0) & (gathered < full)
+        )
+        sel_owned = valid_sel & (((gathered // groups) % dcp_world) == rank0)
+        col_idx = jnp.arange(512, dtype=jnp.int32)[None, :]
+        slots = jnp.cumsum(sel_owned.astype(jnp.int32), axis=1) - 1
+        slots = jnp.where(sel_owned, slots, 512 + col_idx)
+        row_idx = jnp.arange(tokens, dtype=jnp.int32)[:, None]
+        compacted = (
+            jnp.zeros((tokens, 1024), jnp.int32)
+            .at[row_idx, slots]
+            .set(jnp.maximum(gathered, 0), unique_indices=True)[:, :512]
+        )
+        counts_1d = jnp.sum(sel_owned.astype(jnp.int32), axis=1)
+        tail_owned = (
+            (lengths > 0)
+            & (lengths % 4 != 0)
+            & ((((lengths // 4) // groups) % dcp_world) == rank0)
+        )
+        rems_1d = jnp.where(tail_owned, lengths % 4, 0).astype(jnp.int32)
+        tail_ids = jnp.where(tail_owned[:, None], full, 0)
+    else:
+        live = jnp.arange(512)[None, :] < full
+        compacted = jnp.where(live, jnp.maximum(gathered, 0), 0)
+        counts_1d = jnp.minimum(jnp.maximum(lengths, 0) // 4, 512).astype(jnp.int32)
+        rems_1d = jnp.where(lengths > 0, lengths % 4, 0).astype(jnp.int32)
+        tail_ids = jnp.where(lengths[:, None] % 4 != 0, full, 0)
+
+    tails = _physical(tail_ids, table, groups, num_pages, dcp_world).reshape(-1)
+    phys = _physical(compacted, table, groups, num_pages, dcp_world).reshape(-1)
+    scale = k_scale * math.log2(math.e) / 16
+
+    padded = pl.cdiv(max(tokens, 16), 16) * 16
+    pad_rows = padded - tokens
+    query_8 = jnp.pad(query, ((0, pad_rows), (0, 8 - nh), (0, 0)))
+    counts_in = jnp.pad(counts_1d, (0, pad_rows)) if pad_rows else counts_1d
+    rems_in = jnp.pad(rems_1d, (0, pad_rows)) if pad_rows else rems_1d
+    tails_in = jnp.pad(tails, (0, pad_rows)) if pad_rows else tails
+    gathered_in = jnp.pad(phys, (0, pad_rows * 512)) if pad_rows else phys
+
+    active_rows = jnp.max(
+        jnp.where(
+            (counts_in[:padded] > 0) | (rems_in[:padded] > 0),
+            jnp.arange(1, padded + 1, dtype=jnp.int32),
+            0,
+        )
+    )
+    active_in = jnp.broadcast_to(active_rows, (128,))
+    phys_3d = gathered_in.reshape(padded, 64, 8)
+    count_2d = counts_in[:padded][:, None]
+    pkt_end = (jnp.arange(64, dtype=jnp.int32)[None, :] + 1) * 8
+    bulk_in = (
+        (
+            (pkt_end <= count_2d)
+            & jnp.all(
+                phys_3d[:, :, 1:]
+                == phys_3d[:, :, :1] + jnp.arange(1, 8, dtype=jnp.int32)[None, None, :],
+                axis=-1,
+            )
+        )
+        .astype(jnp.int32)
+        .reshape(-1)
+    )
+    pf_width = _smem_row_width(padded)
+    if pf_width > padded:
+        counts_in = jnp.pad(counts_in, (0, pf_width - padded))
+        rems_in = jnp.pad(rems_in, (0, pf_width - padded))
+        tails_in = jnp.pad(tails_in, (0, pf_width - padded))
+    chunk = 64 if padded % 64 == 0 else 16
+    depth = 4
+
+    def ring_kernel(
+        cnts,
+        rems,
+        last,
+        active_ref,
+        q,
+        kv,
+        bulk_kv,
+        carrier,
+        out,
+        lse_out,
+        ring,
+        tail_ring,
+        sem,
+        tail_sem,
+    ):
+        base = pl.program_id(0) * chunk
+        block_live = jnp.minimum(jnp.maximum(active_ref[0] - base, 0), chunk)
+
+        def transfer_row(i, *, wait: bool):
+            slot = i % depth
+            row = base + i
+            count = cnts[row]
+            rem = rems[row]
+            has_kv = (count > 0) | (rem > 0)
+            if not wait:
+
+                @pl.when(has_kv & (count < 512))
+                def clear_buf():
+                    ring[slot] = jnp.zeros((2, 512, 4, 256), pool.dtype)
+
+                @pl.when(has_kv & (rem == 0))
+                def clear_tail():
+                    tail_ring[slot] = jnp.zeros((2, 4, 256), pool.dtype)
+
+            @pl.loop(0, pl.cdiv(count, 8))
+            def copy_packets(p):
+                j0 = pl.multiple_of(p * 8, 8)
+
+                @pl.when(bulk_kv[i * 64 + p] != 0)
+                def copy_bulk():
+                    grp0 = kv[i * 512 + j0]
+                    for side in range(2):
+                        dma = pltpu.make_async_copy(
+                            carrier.at[pl.ds(grp0 + (component + side) * groups, 8)],
+                            ring.at[slot, side, pl.ds(j0, 8)],
+                            sem.at[slot],
+                        )
+                        if wait:
+                            dma.wait()
+                        else:
+                            dma.start()
+
+                @pl.when(bulk_kv[i * 64 + p] == 0)
+                def copy_singles():
+                    n_rem = jnp.minimum(count - j0, 8)
+
+                    @pl.loop(0, n_rem)
+                    def copy_one(k):
+                        j = j0 + k
+                        grp = kv[i * 512 + j]
+                        for side in range(2):
+                            dma = pltpu.make_async_copy(
+                                carrier.at[grp + (component + side) * groups],
+                                ring.at[slot, side, j],
+                                sem.at[slot],
+                            )
+                            if wait:
+                                dma.wait()
+                            else:
+                                dma.start()
+
+            @pl.when(rem != 0)
+            def copy_tail():
+                t_grp = last[row]
+                for side in range(2):
+                    tdma = pltpu.make_async_copy(
+                        carrier.at[t_grp + (component + side) * groups],
+                        tail_ring.at[slot, side],
+                        tail_sem.at[slot],
+                    )
+                    if wait:
+                        tdma.wait()
+                    else:
+                        tdma.start()
+
+        @pl.when(block_live == 0)
+        def zero_block():
+            out[...] = jnp.zeros((chunk, 8, 256), jnp.float32)
+            lse_out[...] = jnp.full((chunk, 8, 128), -jnp.inf, jnp.float32)
+
+        @pl.when(block_live > 0)
+        def run_block():
+            @pl.when(block_live < chunk)
+            def zero_trailing():
+                out[...] = jnp.zeros((chunk, 8, 256), jnp.float32)
+                lse_out[...] = jnp.full((chunk, 8, 128), -jnp.inf, jnp.float32)
+
+            @pl.loop(0, jnp.minimum(depth, block_live))
+            def prime(i):
+                transfer_row(i, wait=False)
+
+            @pl.loop(0, block_live)
+            def step(i):
+                slot = i % depth
+                row = base + i
+                count = cnts[row]
+                rem = rems[row]
+                has_kv = (count > 0) | (rem > 0)
+                transfer_row(i, wait=True)
+
+                @pl.when(~has_kv)
+                def zero_row():
+                    out[i] = jnp.zeros((8, 256), jnp.float32)
+                    lse_out[i] = jnp.full((8, 128), -jnp.inf, jnp.float32)
+
+                @pl.when(has_kv)
+                def attend_row():
+                    key, value = (
+                        ring[slot, side].reshape(2048, 256).astype(jnp.bfloat16)
+                        for side in range(2)
+                    )
+                    valid = jnp.arange(2048) < count * 4
+                    tail_kv = tuple(
+                        tail_ring[slot, side].astype(jnp.bfloat16) for side in range(2)
+                    )
+                    y_row, lse_row = _attend(
+                        q[i][:nh],
+                        None,
+                        key,
+                        value,
+                        valid,
+                        tail_kv,
+                        rem,
+                        scale,
+                        v_scale,
+                        return_lse=True,
+                    )
+                    out[i] = jnp.pad(y_row, ((0, 8 - nh), (0, 0)))
+                    lse_pad = jnp.pad(lse_row, (0, 128 - nh), constant_values=-jnp.inf)
+                    lse_out[i] = jnp.broadcast_to(lse_pad[None, :], (8, 128))
+
+                @pl.when(i + depth < block_live)
+                def refill():
+                    transfer_row(i + depth, wait=False)
+
+    chunk_8 = pl.BlockSpec((chunk, 8, 256), lambda b, *_: (b, 0, 0))
+    chunk_lse = pl.BlockSpec((chunk, 8, 128), lambda b, *_: (b, 0, 0))
+    out_raw, lse_raw = pl.pallas_call(
+        ring_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(padded // chunk,),
+            in_specs=[
+                chunk_8,
+                pl.BlockSpec(
+                    (chunk * 512,), lambda b, *_: (b,), memory_space=pltpu.SMEM
+                ),
+                pl.BlockSpec(
+                    (chunk * 64,), lambda b, *_: (b,), memory_space=pltpu.SMEM
+                ),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=(chunk_8, chunk_lse),
+            scratch_shapes=[
+                pltpu.VMEM((depth, 2, 512, 4, 256), pool.dtype),
+                pltpu.VMEM((depth, 2, 4, 256), pool.dtype),
+                pltpu.SemaphoreType.DMA((depth,)),
+                pltpu.SemaphoreType.DMA((depth,)),
+            ],
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((padded, 8, 256), jnp.float32),
+            jax.ShapeDtypeStruct((padded, 8, 128), jnp.float32),
+        ),
+        name="qsa_tp8_paged_lse",
+    )(
+        counts_in,
+        rems_in,
+        tails_in,
+        active_in,
+        query_8,
+        gathered_in,
+        bulk_in,
+        pool.reshape(-1, 4, 256),
+    )
+    return out_raw[:tokens, :nh, :], lse_raw[:tokens, 0, :nh]
 
 
 def qsa(
@@ -31,12 +324,28 @@ def qsa(
     main_slot=-1,
     k_scale=1.0,
     v_scale=1.0,
+    dcp=None,
+    return_lse=False,
 ):
     """Use a compact SC result or stream physical groups for large HBM pools.
 
     The last 0..3 causal tokens have no completed index key. Fetch their
     native group separately, masking all uncommitted bytes before the PV dot.
     """
+    if return_lse or dcp is not None:
+        if not return_lse:
+            raise ValueError("TP8 QSA DCP attention requires return_lse=True")
+        return _qsa_lse(
+            query,
+            gathered,
+            lengths,
+            table,
+            pool,
+            main_slot=main_slot,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            dcp=dcp,
+        )
     tokens = len(query)
     direct = gathered.ndim == 2
     groups = page_size(pool) // 4

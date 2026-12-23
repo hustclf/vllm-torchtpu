@@ -981,12 +981,8 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     out_new_f = np.asarray(out_new, np.float32)
     out_ref_f = np.asarray(out_ref_g, np.float32)
     out_srv_f = np.asarray(out_served, np.float32)
-    val_row_max = np.max(
-        np.abs(np.asarray(value, np.float32)), axis=-1, keepdims=True
-    )
-    hid_row_max = np.max(
-        np.abs(np.asarray(hidden, np.float32)), axis=-1, keepdims=True
-    )
+    val_row_max = np.max(np.abs(np.asarray(value, np.float32)), axis=-1, keepdims=True)
+    hid_row_max = np.max(np.abs(np.asarray(hidden, np.float32)), axis=-1, keepdims=True)
     mag = np.maximum(
         np.maximum(np.abs(out_srv_f), np.maximum(val_row_max, hid_row_max)), 1.0
     )
@@ -1246,3 +1242,137 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
             assert c_fp8 is not None and c_fp8_sel is not None and c_fp8_att is not None
             del c_fp8, c_fp8_sel, c_fp8_att
         jax.clear_caches()
+
+        dcp_cols = 258
+        for tokens in (16, 64, 128, 256, 512, 1024, 3072, 8192):
+            if tokens <= 128:
+                dcp_sel_args = (
+                    st((tokens, 2560), bf16),
+                    st((2560, 1536), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 640), fp8),
+                    st((256,), bf16),
+                    st((256,), bf16),
+                    st((128,), bf16),
+                    st((128,), bf16),
+                    st((tokens,), i32),
+                    st((262144, 128), bf16),
+                    pool_st,
+                    st((reqs + 1,), i32),
+                    st((reqs,), i32),
+                    st((reqs,), i32),
+                    st((reqs * dcp_cols,), i32),
+                    st((reqs * cols,), i32),
+                    st((1,), i32),
+                    *scales[:4],
+                )
+                c_dcp_sel = (
+                    jax.jit(
+                        functools.partial(
+                            serving.tp8_qsa_dcp_select_step,
+                            dcp_size=2,
+                            max_query_len=4,
+                            main_slot=1,
+                            compressed_slot=3,
+                        ),
+                        donate_argnums=(11,),
+                    )
+                    .lower(*dcp_sel_args)
+                    .compile()
+                )
+                assert c_dcp_sel is not None
+                del c_dcp_sel
+            if tokens >= 64:
+                dcp_tsel_args = (
+                    st((tokens, 2560), bf16),
+                    st((2560, 1536), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 640), fp8),
+                    st((256,), bf16),
+                    st((256,), bf16),
+                    st((128,), bf16),
+                    st((128,), bf16),
+                    st((tokens,), i32),
+                    st((262144, 128), bf16),
+                    pool_st,
+                    st((reqs + 1,), i32),
+                    st((reqs,), i32),
+                    st((reqs,), i32),
+                    st((reqs * dcp_cols,), i32),
+                    st((reqs * cols,), i32),
+                    st((1,), i32),
+                    st((1,), i32),
+                    *scales[:4],
+                )
+                c_dcp_tsel = (
+                    jax.jit(
+                        functools.partial(
+                            serving.tp8_qsa_token_select_dcp_step,
+                            shard_size=8,
+                            dcp_size=2,
+                            max_query_len=4,
+                            main_slot=1,
+                            compressed_slot=3,
+                        ),
+                        donate_argnums=(11,),
+                    )
+                    .lower(*dcp_tsel_args)
+                    .compile()
+                )
+                assert c_dcp_tsel is not None
+                del c_dcp_tsel
+            dcp_att_args = (
+                st((tokens, 6, 256), bf16),
+                st((tokens, 512), i32),
+                st((tokens,), i32),
+                st((tokens,), i32),
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs * dcp_cols,), i32),
+                pool_st,
+                st((1,), i32),
+            )
+            for ret_sel in (False, True):
+                c_dcp_att = (
+                    jax.jit(
+                        functools.partial(
+                            serving.tp8_qsa_dcp_attend_step,
+                            dcp_size=2,
+                            max_query_len=4,
+                            main_slot=1,
+                            return_selected=ret_sel,
+                        )
+                    )
+                    .lower(*dcp_att_args)
+                    .compile()
+                )
+                assert c_dcp_att is not None
+                del c_dcp_att
+            c_comb_own = (
+                jax.jit(serving.tp8_qsa_dcp_combine_own_project_step)
+                .lower(
+                    st((2, tokens, 3, 256), f32),
+                    st((2, tokens, 3), f32),
+                    st((tokens, 3, 256), bf16),
+                    st((768, 2560), fp8),
+                    scales[4],
+                )
+                .compile()
+            )
+            c_comb_full = (
+                jax.jit(serving.tp8_qsa_dcp_combine_full_project_step)
+                .lower(
+                    st((2, tokens, 6, 256), f32),
+                    st((2, tokens, 6), f32),
+                    st((tokens, 3, 256), bf16),
+                    st((1,), i32),
+                    st((768, 2560), fp8),
+                    scales[4],
+                )
+                .compile()
+            )
+            assert c_comb_own is not None and c_comb_full is not None
+            del c_comb_own, c_comb_full
+            jax.clear_caches()

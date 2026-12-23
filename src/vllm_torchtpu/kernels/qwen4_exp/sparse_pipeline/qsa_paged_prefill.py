@@ -15,13 +15,15 @@ from .projection import project_tile
 _ROWS = 128
 
 
-def _attend(q, g, key, value, valid, tail, remainder, scale, v_scale):
+def _attend(
+    q, g, key, value, valid, tail, remainder, scale, v_scale, *, return_lse=False
+):
     """Keep the incomplete group off the MXU and out of its 2048-row tile."""
-    query = jnp.pad(q, ((0, 13), (0, 0)))
+    nh = q.shape[0]
+    query = jnp.pad(q, ((0, 16 - nh), (0, 0)))
     scores = jnp.dot(query, key.T, preferred_element_type=jnp.float32)
-    # Only three query rows are live. Do the VPU work on these rows,
-    # leaving the MXU padding out of the tail and softmax reductions.
-    scores = scores[:3] * scale
+    # Only live query rows need VPU work, leaving MXU padding out of softmax.
+    scores = scores[:nh] * scale
     if valid is not None:
         scores = jnp.where(valid[None, :], scores, -1.0e30)
     # Uncommitted FP8 bytes may be NaNs, including the fourth row. Mask
@@ -35,13 +37,22 @@ def _attend(q, g, key, value, valid, tail, remainder, scale, v_scale):
     high = jnp.maximum(jnp.max(scores, axis=1, keepdims=True), jnp.max(dots, axis=0))
     prob = jnp.exp2(scores - high)
     acc = jnp.dot(
-        jnp.pad(prob.astype(jnp.bfloat16), ((0, 13), (0, 0))),
+        jnp.pad(prob.astype(jnp.bfloat16), ((0, 16 - nh), (0, 0))),
         value,
         preferred_element_type=jnp.float32,
-    )[:3]
+    )[:nh]
     p = jnp.exp2(dots - high[None, :, :])
     acc += jnp.sum(p.astype(jnp.bfloat16).astype(jnp.float32) * tail_v, axis=0)
     mass = jnp.sum(prob, axis=1, keepdims=True) + jnp.sum(p, axis=0)
+    if return_lse:
+        safe_mass = jnp.where(mass > 0, mass, 1.0)
+        y = jnp.where(mass > 0, acc * (v_scale / safe_mass), 0.0)
+        lse = jnp.where(
+            mass[:, 0] > 0,
+            (high[:, 0] + jnp.log2(safe_mass[:, 0])) * math.log(2.0),
+            -jnp.inf,
+        )
+        return y, lse
     y = acc * (v_scale / mass)
     return y.astype(jnp.bfloat16) * jax.nn.sigmoid(g.astype(jnp.float32)).astype(
         jnp.bfloat16

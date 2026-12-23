@@ -227,13 +227,17 @@ def build_tp8_qsa_op():
         main_slot=-1,
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
+        return_selected=True,
     ):
+        sel_shape = (
+            (hidden.shape[0], token_topk + compress_ratio - 1)
+            if return_selected
+            else (0, 0)
+        )
         return (
             torch.empty_like(pool),
             torch.empty_like(hidden),
-            positions.new_empty(
-                (hidden.shape[0], token_topk + compress_ratio - 1), dtype=torch.int32
-            ),
+            positions.new_empty(sel_shape, dtype=torch.int32),
         )
 
     def run(*args, **kwargs):
@@ -334,13 +338,15 @@ def _tp8_token_shard_ops():
         main_slot=-1,
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
+        return_selected=True,
     ):
         tokens = q.shape[0]
+        sel_shape = (
+            (tokens, token_topk + compress_ratio - 1) if return_selected else (0, 0)
+        )
         return (
             q.new_empty((tokens, wo.shape[1]), dtype=torch.bfloat16),
-            lengths.new_empty(
-                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
-            ),
+            lengths.new_empty(sel_shape, dtype=torch.int32),
         )
 
     return select, attend
@@ -409,10 +415,386 @@ def build_tp8_qsa_token_shard_op(tp_group):
                 "main_slot",
                 "max_query_len",
                 "mask_max_len",
+                "return_selected",
             )
             if name in kwargs
         }
         return attend(*attend_args, **attend_kw)
+
+    return run
+
+
+@functools.cache
+def _tp8_dcp_ops():
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline.serving import (
+        MASK_LIMIT,
+        tp8_qsa_dcp_attend_step,
+        tp8_qsa_dcp_combine_full_project_step,
+        tp8_qsa_dcp_combine_own_project_step,
+        tp8_qsa_dcp_select_step,
+        tp8_qsa_token_select_dcp_step,
+    )
+
+    select = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_dcp_select",
+        tp8_qsa_dcp_select_step,
+        donate_argnums=(11,),
+    )
+
+    @select.register_fake
+    def select_fake(
+        hidden,
+        wqg,
+        wk,
+        wv,
+        wi,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        qg_scale=None,
+        key_scale=None,
+        value_scale=None,
+        index_scale=None,
+        compress_ratio=4,
+        token_topk=2048,
+        norm_eps=1e-6,
+        rotary_dim=64,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens = hidden.shape[0]
+        return (
+            torch.empty_like(pool),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty(
+                (tokens, token_topk // compress_ratio), dtype=torch.int32
+            ),
+        )
+
+    token_select = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_token_select_dcp",
+        tp8_qsa_token_select_dcp_step,
+        donate_argnums=(11,),
+    )
+
+    @token_select.register_fake
+    def token_select_fake(
+        hidden,
+        wqg,
+        wk,
+        wv,
+        wi,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        qg_scale=None,
+        key_scale=None,
+        value_scale=None,
+        index_scale=None,
+        compress_ratio=4,
+        token_topk=2048,
+        norm_eps=1e-6,
+        rotary_dim=64,
+        shard_size=8,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens = hidden.shape[0]
+        return (
+            torch.empty_like(pool),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            hidden.new_empty((tokens, 3, 256), dtype=torch.bfloat16),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty(
+                (tokens // shard_size, token_topk // compress_ratio),
+                dtype=torch.int32,
+            ),
+        )
+
+    attend = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_dcp_attend",
+        tp8_qsa_dcp_attend_step,
+    )
+
+    @attend.register_fake
+    def attend_fake(
+        q_pair,
+        blocks,
+        lengths,
+        req,
+        starts,
+        context,
+        main_table,
+        pool,
+        dcp_rank,
+        compress_ratio=4,
+        token_topk=2048,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+        mask_max_len=MASK_LIMIT,
+        return_selected=True,
+    ):
+        tokens, nh, dim = q_pair.shape
+        sel_shape = (
+            (tokens, token_topk + compress_ratio - 1) if return_selected else (0, 0)
+        )
+        return (
+            q_pair.new_empty((tokens, nh, dim), dtype=torch.float32),
+            q_pair.new_empty((tokens, nh), dtype=torch.float32),
+            lengths.new_empty(sel_shape, dtype=torch.int32),
+        )
+
+    combine_own = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_dcp_combine_own_project",
+        tp8_qsa_dcp_combine_own_project_step,
+    )
+
+    @combine_own.register_fake
+    def combine_own_fake(out_mine, lse_mine, gate, wo, output_scale=None):
+        return gate.new_empty((gate.shape[0], wo.shape[1]), dtype=torch.bfloat16)
+
+    combine_full = pallas.jax_op(
+        "qwen4_exp::tp8_qsa_dcp_combine_full_project",
+        tp8_qsa_dcp_combine_full_project_step,
+    )
+
+    @combine_full.register_fake
+    def combine_full_fake(out_pair, lse_pair, gate, dcp_rank, wo, output_scale=None):
+        return gate.new_empty((gate.shape[0], wo.shape[1]), dtype=torch.bfloat16)
+
+    return select, token_select, attend, combine_own, combine_full
+
+
+def _tp8_dcp_finish(
+    out_f32,
+    lse_f32,
+    gate,
+    wo,
+    output_scale,
+    dcp_rank,
+    pair_group,
+    size,
+    combine_own,
+    combine_full,
+):
+    tokens, local_heads, dim = gate.shape
+    scale_args = (output_scale,) if output_scale is not None else ()
+    if envs.VLLM_TPU_QSA_DCP_HEAD_EXCHANGE:
+        out_mine = _all_to_all(
+            out_f32.reshape(tokens, size, local_heads, dim)
+            .transpose(0, 1)
+            .reshape(size * tokens, local_heads, dim),
+            pair_group,
+        ).reshape(size, tokens, local_heads, dim)
+        lse_mine = _all_to_all(
+            lse_f32.reshape(tokens, size, local_heads)
+            .transpose(0, 1)
+            .reshape(size * tokens, local_heads),
+            pair_group,
+        ).reshape(size, tokens, local_heads)
+        return combine_own(out_mine, lse_mine, gate, wo, *scale_args)
+    out_pair = pair_group.all_gather(out_f32.unsqueeze(0).contiguous(), dim=0)
+    lse_pair = pair_group.all_gather(lse_f32.unsqueeze(0).contiguous(), dim=0)
+    return combine_full(out_pair, lse_pair, gate, dcp_rank, wo, *scale_args)
+
+
+def build_tp8_qsa_dcp_op(pair_group, size: int = 2):
+    """TP8 Plane-Major QSA with main KV split across DCP-2 pairs."""
+    select, _, attend, combine_own, combine_full = _tp8_dcp_ops()
+
+    def run(*args, dcp_rank, **kwargs):
+        args = list(args)
+        for index in (10, 13, 14, 15, 16, 17):
+            args[index] = args[index].to(torch.int32)
+        dcp_rank = dcp_rank.to(torch.int32)
+        wo = args[5]
+        scales = args[18:23]
+        select_scales = scales[:4]
+        output_scale = scales[4] if len(scales) == 5 else None
+        pool = args[12]
+        select_args = (*args[:5], *args[6:18], dcp_rank, *select_scales)
+        select_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "norm_eps",
+                "rotary_dim",
+                "k_scale",
+                "v_scale",
+                "compressed_slot",
+                "main_slot",
+                "max_query_len",
+            )
+            if name in kwargs
+        }
+        updated, q, g, lengths, req, blocks = select(
+            *select_args, dcp_size=size, **select_kw
+        )
+        pool.copy_(updated)
+        q_pair = pair_group.all_gather(q.contiguous(), dim=1)
+        attend_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "k_scale",
+                "v_scale",
+                "main_slot",
+                "max_query_len",
+                "mask_max_len",
+                "return_selected",
+            )
+            if name in kwargs
+        }
+        out_f32, lse_f32, selected = attend(
+            q_pair,
+            blocks,
+            lengths,
+            req,
+            args[13],
+            args[14],
+            args[16],
+            pool,
+            dcp_rank,
+            dcp_size=size,
+            **attend_kw,
+        )
+        output = _tp8_dcp_finish(
+            out_f32,
+            lse_f32,
+            g,
+            wo,
+            output_scale,
+            dcp_rank,
+            pair_group,
+            size,
+            combine_own,
+            combine_full,
+        )
+        return output, selected
+
+    return run
+
+
+def build_tp8_qsa_token_shard_dcp_op(tp_group, pair_group, size: int = 2):
+    """TP8 Plane-Major QSA with 8-way token-sharded indexer and DCP-2 main KV."""
+    world = int(tp_group.world_size)
+    _, token_select, attend, combine_own, combine_full = _tp8_dcp_ops()
+
+    def run(*args, shard_index, dcp_rank, **kwargs):
+        tokens = args[0].shape[0]
+        torch._check(tokens % world == 0)
+        args = list(args)
+        for index in (10, 13, 14, 15, 16, 17):
+            args[index] = args[index].to(torch.int32)
+        shard_index = shard_index.to(torch.int32)
+        dcp_rank = dcp_rank.to(torch.int32)
+        wo = args[5]
+        scales = args[18:23]
+        select_scales = scales[:4]
+        output_scale = scales[4] if len(scales) == 5 else None
+        pool = args[12]
+        select_args = (*args[:5], *args[6:18], shard_index, dcp_rank, *select_scales)
+        select_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "norm_eps",
+                "rotary_dim",
+                "k_scale",
+                "v_scale",
+                "compressed_slot",
+                "main_slot",
+                "max_query_len",
+            )
+            if name in kwargs
+        }
+        updated, q, g, lengths, req, local_blocks = token_select(
+            *select_args, shard_size=world, dcp_size=size, **select_kw
+        )
+        pool.copy_(updated)
+        blocks = _all_gather_ranks(local_blocks, tp_group).reshape(
+            -1, local_blocks.shape[-1]
+        )[:tokens]
+        q_pair = pair_group.all_gather(q.contiguous(), dim=1)
+        attend_kw = {
+            name: kwargs[name]
+            for name in (
+                "compress_ratio",
+                "token_topk",
+                "k_scale",
+                "v_scale",
+                "main_slot",
+                "max_query_len",
+                "mask_max_len",
+                "return_selected",
+            )
+            if name in kwargs
+        }
+        out_f32, lse_f32, selected = attend(
+            q_pair,
+            blocks,
+            lengths,
+            req,
+            args[13],
+            args[14],
+            args[16],
+            pool,
+            dcp_rank,
+            dcp_size=size,
+            **attend_kw,
+        )
+        output = _tp8_dcp_finish(
+            out_f32,
+            lse_f32,
+            g,
+            wo,
+            output_scale,
+            dcp_rank,
+            pair_group,
+            size,
+            combine_own,
+            combine_full,
+        )
+        return output, selected
 
     return run
 

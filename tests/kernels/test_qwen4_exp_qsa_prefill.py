@@ -861,3 +861,173 @@ def test_partial_bucket_in_place_aligned_and_ranged_bitset_cpu(monkeypatch):
         rtol=1e-2,
     )
     np.testing.assert_array_equal(np.asarray(got_out[live_tokens:], np.float32), 0.0)
+
+
+@pytest.mark.parametrize("aligned_single", [False, True])
+def test_dcp2_mixed_and_prefill_parity_vs_nondcp(aligned_single):
+    """2-rank DCP-2 (`dcp_rank=0` and `dcp_rank=1`) plane-major prefill + short
+    mixed attention + LSE combine + FP8 O-projection must match non-DCP
+    `_attend_mixed` across:
+    - `< 512` rows where `dcp_rank=1` owns zero keys,
+    - blocks straddling the 2048 dense/sparse boundary,
+    - multi-page sparse history (`> 5000`) with partial 1..3-token tail groups,
+    - both `packed()` multi-request and in-place `aligned()` (`q_rows=512`) paths."""
+    from vllm_torchtpu.kernels.qwen4_exp.qsa import _token_metadata
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
+
+    rng = np.random.default_rng(20261224 + int(aligned_single))
+    tokens, page, slot = 1024, 512, 1
+    pair_comp = slot * 2
+    # 16 pages per request in non-DCP (8192 tokens) -> 8 columns in DCP-2.
+    full_cols, dcp_cols = 16, 8
+    n_reqs = 4
+    num_full_pages = n_reqs * full_cols + 2
+    pool_full = np.full((num_full_pages, page, 1, 4, 256), np.nan, dtype=float8_e4m3fn)
+    pool_dcp = [
+        np.full((n_reqs * dcp_cols + 2, page, 1, 4, 256), np.nan, dtype=float8_e4m3fn)
+        for _ in range(2)
+    ]
+    full_table = np.zeros((n_reqs, full_cols), dtype=np.int32)
+    dcp_table = np.zeros((n_reqs, dcp_cols), dtype=np.int32)
+    for r in range(n_reqs):
+        full_table[r] = 1 + r * full_cols + np.arange(full_cols, dtype=np.int32)
+        dcp_table[r] = 1 + r * dcp_cols + np.arange(dcp_cols, dtype=np.int32)
+
+    if aligned_single:
+        starts = np.array([0, 600, 600, 600, 600], dtype=np.int32)
+        context = np.array([1900, 0, 0, 0], dtype=np.int32)
+    else:
+        # Req 0: 3 short tokens (<512, rank 1 owns 0 keys!), Req 1: straddles 2048,
+        # Req 2: sparse >5200, Req 3: empty.
+        starts = np.array([0, 3, 403, 703, 703], dtype=np.int32)
+        context = np.array([10, 1900, 5201, 0], dtype=np.int32)
+
+    # Populate identical logical K/V tokens into non-DCP pool_full and DCP-2
+    # [pool_dcp[0], pool_dcp[1]] (where column c stores even block 2c on rank 0
+    # and odd block 2c+1 on rank 1).
+    for r, sz in enumerate(np.diff(starts)):
+        if sz == 0:
+            continue
+        end = int(context[r] + sz)
+        k_tok = rng.uniform(-0.5, 0.5, (end, 256)).astype(float8_e4m3fn)
+        v_tok = rng.uniform(-0.5, 0.5, (end, 256)).astype(float8_e4m3fn)
+        for pos in range(end):
+            p_full = full_table[r, pos // page]
+            g_in_page = (pos % page) // 4
+            lane = pos % 4
+            pool_full[p_full, pair_comp * (page // 4) + g_in_page, 0, lane] = k_tok[pos]
+            pool_full[p_full, (pair_comp + 1) * (page // 4) + g_in_page, 0, lane] = (
+                v_tok[pos]
+            )
+
+            owner = (pos // page) % 2
+            p_dcp = dcp_table[r, pos // (2 * page)]
+            pool_dcp[owner][p_dcp, pair_comp * (page // 4) + g_in_page, 0, lane] = (
+                k_tok[pos]
+            )
+            pool_dcp[owner][
+                p_dcp, (pair_comp + 1) * (page // 4) + g_in_page, 0, lane
+            ] = v_tok[pos]
+
+    # Pair has 2 ranks * 3 Q heads = 6 Q heads total.
+    q_pair = rng.uniform(-0.5, 0.5, (tokens, 6, 256)).astype(bfloat16)
+    g_pair = rng.uniform(-0.5, 0.5, (tokens, 6, 256)).astype(bfloat16)
+    wo_pair = [
+        rng.uniform(-0.1, 0.1, (768, 2560)).astype(float8_e4m3fn) for _ in range(2)
+    ]
+    scale_pair = [rng.uniform(0.05, 0.2, (2560,)).astype(np.float32) for _ in range(2)]
+
+    req_j, pos_j, valid_j = _token_metadata(
+        tokens, jnp.asarray(starts), jnp.asarray(context)
+    )
+    lengths_np = np.where(np.asarray(valid_j), np.asarray(pos_j) + 1, 0).astype(
+        np.int32
+    )
+    ids = np.full((tokens, 512), -1, dtype=np.int32)
+    for t in range(int(starts[-1])):
+        full_grps = int(lengths_np[t]) // 4
+        if full_grps > 0:
+            cnt = min(full_grps, 512 if t % 3 == 0 else 45)
+            ids[t, :cnt] = rng.choice(full_grps, size=cnt, replace=False)
+
+    k_scale, v_scale = 0.5, 0.75
+    with pltpu.force_tpu_interpret_mode():
+        # Non-DCP reference for rank 0 (heads 0..2) and rank 1 (heads 3..5).
+        refs = []
+        for rk in range(2):
+            _, y_ref, sel_ref = serving._attend_mixed(
+                jnp.asarray(q_pair[:, rk * 3 : (rk + 1) * 3]),
+                jnp.asarray(g_pair[:, rk * 3 : (rk + 1) * 3]),
+                jnp.asarray(ids),
+                jnp.asarray(lengths_np),
+                req_j,
+                jnp.asarray(starts),
+                jnp.asarray(context),
+                jnp.asarray(full_table),
+                jnp.asarray(pool_full),
+                jnp.asarray(wo_pair[rk]),
+                jnp.asarray(scale_pair[rk]),
+                max_query_len=4,
+                mask_max_len=8192,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                main_slot=slot,
+                return_selected=(rk == 0),
+            )
+            refs.append((np.asarray(y_ref, np.float32), np.asarray(sel_ref)))
+
+        # DCP-2 execution across rank 0 and rank 1.
+        outs_f32, lses_f32, sels_dcp = [], [], []
+        for rk in range(2):
+            out_r, lse_r, sel_r = serving.tp8_qsa_dcp_attend_step(
+                jnp.asarray(q_pair),
+                jnp.asarray(ids),
+                jnp.asarray(lengths_np),
+                req_j,
+                jnp.asarray(starts),
+                jnp.asarray(context),
+                jnp.asarray(dcp_table.reshape(-1)),
+                jnp.asarray(pool_dcp[rk]),
+                jnp.asarray([rk], jnp.int32),
+                dcp_size=2,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                main_slot=slot,
+                max_query_len=4,
+                return_selected=(rk == 0),
+            )
+            outs_f32.append(out_r)
+            lses_f32.append(lse_r)
+            sels_dcp.append(np.asarray(sel_r))
+
+        out_pair = jnp.stack(outs_f32, axis=0)  # [2, T, 6, 256]
+        lse_pair = jnp.stack(lses_f32, axis=0)  # [2, T, 6]
+        for rk in range(2):
+            out_mine = out_pair[:, :, rk * 3 : (rk + 1) * 3, :]
+            lse_mine = lse_pair[:, :, rk * 3 : (rk + 1) * 3]
+            y_own = serving.tp8_qsa_dcp_combine_own_project_step(
+                out_mine,
+                lse_mine,
+                jnp.asarray(g_pair[:, rk * 3 : (rk + 1) * 3]),
+                jnp.asarray(wo_pair[rk]),
+                jnp.asarray(scale_pair[rk]),
+            )
+            y_full = serving.tp8_qsa_dcp_combine_full_project_step(
+                out_pair,
+                lse_pair,
+                jnp.asarray(g_pair[:, rk * 3 : (rk + 1) * 3]),
+                jnp.asarray([rk], jnp.int32),
+                jnp.asarray(wo_pair[rk]),
+                jnp.asarray(scale_pair[rk]),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(y_own, np.float32), np.asarray(y_full, np.float32)
+            )
+            np.testing.assert_allclose(
+                np.asarray(y_own, np.float32),
+                refs[rk][0],
+                atol=1.5e-2,
+                rtol=1.5e-2,
+            )
+        np.testing.assert_array_equal(sels_dcp[0], refs[0][1])
+        assert sels_dcp[1].shape == (0, 0) and refs[1][1].shape == (0, 0)

@@ -556,11 +556,17 @@ def test_tp8_env_safeguards_rp_graph_microbatch_and_megakernel_config(monkeypatc
     with pytest.raises(ValueError, match="whole=1 and VLLM_TPU_MK_WHOLE_L47=1"):
         qcfg.validate_config(cfg)
 
-    # DCP=2 must be rejected under TP8.
+    # DCP=2 without compressed DCP must be permitted under TP8; compressed DCP
+    # must be rejected.
+    monkeypatch.setattr(envs, "VLLM_TPU_MEGAKERNEL", "whole=1,wholerows=128")
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_L47", True)
     monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 2)
-    with pytest.raises(ValueError, match="no DCP"):
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_COMPRESSED_DCP", False)
+    qcfg.validate_config(cfg)
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_COMPRESSED_DCP", True)
+    with pytest.raises(ValueError, match="no compressed DCP"):
         qcfg.validate_config(cfg)
 
 
@@ -878,3 +884,136 @@ def test_tp8_replicated_token_shard_backbone_rp_symbolic_trace(monkeypatch):
                             f"trace at {n_tok} specialized against RP bucket "
                             f"{rp_bucket}: {failed}"
                         )
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("head_exchange", [False, True])
+def test_tp8_dcp2_token_shard_bind_pool_and_symbolic_trace(
+    monkeypatch, fp8, head_exchange
+):
+    """Register `build_tp8_qsa_dcp_op` and `build_tp8_qsa_token_shard_dcp_op`
+    via `bind_pool` under `VLLM_TPU_QSA_MAIN_KV_DCP=2` and symbolically trace
+    both `return_selected=False` and `return_selected=True` across SP buckets."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from vllm.forward_context import override_forward_context
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
+
+    class _FakeTPGroup:
+        world_size = 8
+        rank_in_group = 3
+
+        def all_gather(self, x, dim=0):
+            reps = [1] * x.ndim
+            reps[dim] = 8
+            return x.repeat(*reps)
+
+    class _FakePairGroup:
+        world_size = 2
+        rank_in_group = 1
+
+        def all_gather(self, x, dim=0):
+            reps = [1] * x.ndim
+            reps[dim] = 2
+            return x.repeat(*reps)
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_TP8_FP8", fp8)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 2)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_COMPRESSED_DCP", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE", head_exchange)
+    monkeypatch.setattr(envs, "QWEN4_EXP_PREFILL_SP", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD", True)
+    qsa_op._tp8_dcp_ops.cache_clear()
+    monkeypatch.setattr(
+        qsa_op, "_all_gather_ranks", lambda x, g: g.all_gather(x.unsqueeze(0), dim=0)
+    )
+    monkeypatch.setattr(qsa_op, "_all_to_all", lambda x, g: x)
+
+    import vllm.distributed as vdist
+
+    monkeypatch.setattr(vdist, "get_tp_group", lambda: _FakeTPGroup())
+    monkeypatch.setattr(qsa_mod, "main_kv_dcp_group", lambda dcp: _FakePairGroup())
+    with torch.device("cpu"):
+        layer = Qwen4ExpQSA(
+            config=attention_config(),
+            tp_size=8,
+            tp_rank=3,
+            max_model_len=262144,
+            cache_dtype="fp8",
+            pooled=True,
+            prefix="model.layers.3.self_attn",
+            max_query_len=4,
+            max_num_seqs=32,
+        )
+        assert layer.main_kv_dcp == 2
+        pool = torch.zeros((16, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+        layer.bind_pool(
+            pool,
+            compressed_owner=("g.comp", 1),
+            main_owner=("g.main", 1),
+        )
+        assert layer._tp8_dcp_op is not None
+        assert layer._tp8_token_shard_dcp_op is not None
+        reqs = 32
+        starts = torch.zeros(reqs + 1, dtype=torch.int32)
+        starts[1:] = 1024
+        ctx = torch.zeros(reqs, dtype=torch.int32)
+        ring_bt = torch.zeros((reqs, 1), dtype=torch.int32)
+        main_bt = torch.zeros((reqs, 258), dtype=torch.int32)
+        comp_bt = torch.zeros((reqs, 515), dtype=torch.int32)
+        attn_md = {
+            "model.layers.3.self_attn.raw_ring": SimpleNamespace(block_tables=ring_bt),
+            "g.main": SimpleNamespace(block_tables=main_bt),
+            "g.comp": SimpleNamespace(block_tables=comp_bt),
+        }
+        qsa_md = QSAMetadata(
+            query_start_loc=starts,
+            context_lens=ctx,
+            state_slots=ring_bt,
+            main_block_table=main_bt,
+            compressed_block_table=comp_bt,
+        )
+        with (
+            torch.no_grad(),
+            override_forward_context(SimpleNamespace(attn_metadata=attn_md)),
+        ):
+            for ret_sel in (False, True):
+                for use_shard, n_tok in ((False, 16), (True, 1024), (True, 8192)):
+                    ex_h = torch.zeros((n_tok, 2560), dtype=torch.bfloat16)
+                    ex_p = torch.zeros((n_tok,), dtype=torch.int32)
+                    shape_env = ShapeEnv()
+                    with FakeTensorMode(
+                        allow_non_fake_inputs=True, shape_env=shape_env
+                    ) as fake_mode:
+                        layer.cache_owners = (fake_mode.from_tensor(pool),)
+                        layer.token_shard_index = fake_mode.from_tensor(
+                            torch.tensor([3], dtype=torch.int32)
+                        )
+                        layer.dcp_rank = fake_mode.from_tensor(
+                            torch.tensor([1], dtype=torch.int32)
+                        )
+                        fh = fake_mode.from_tensor(ex_h, static_shapes=False)
+                        fp = fake_mode.from_tensor(ex_p, static_shapes=False)
+                        out, sel = qsa_mod.Qwen4ExpQSA.forward_with_indices(
+                            layer,
+                            fh,
+                            fp,
+                            qsa_md,
+                            reduce=False,
+                            token_shard=use_shard,
+                            write_sink=False,
+                            return_selected=ret_sel,
+                        )
+                        assert out.dtype == torch.bfloat16
+                        assert out.shape == (fh.shape[0], 2560)
+                        if ret_sel:
+                            assert sel.shape == (fh.shape[0], 2051)
+                        else:
+                            assert sel.shape == (0, 0)

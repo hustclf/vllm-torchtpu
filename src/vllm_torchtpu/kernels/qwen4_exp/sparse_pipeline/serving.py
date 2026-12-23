@@ -9,7 +9,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from ..pooled_qsa import select_blocks, token_shard_selection
-from ..qsa_rpa import selected_tokens
+from ..qsa_rpa import dcp_combine, dcp_combine_own, selected_tokens
 from ..request_types import short_request_prefix_tokens
 from . import (
     Weights,
@@ -47,9 +47,15 @@ def _attend_mixed(
     k_scale: float,
     v_scale: float,
     main_slot: int,
+    return_selected: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     tokens = len(q)
     common = dict(k_scale=k_scale, v_scale=v_scale, main_slot=main_slot)
+    sel = (
+        selected_tokens(blocks, lengths, 2048, 4)
+        if return_selected
+        else jnp.empty((0, 0), jnp.int32)
+    )
     capacity = len(context) * max_query_len
     if tokens > max(128, capacity):
         # Short rows consume the same four-token cache as prefill.
@@ -90,10 +96,90 @@ def _attend_mixed(
             y = jax.lax.cond(prefix > 0, _with_short, lambda: y)
         elif int(prefix) > 0:
             y = _with_short()
-        return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+        return cache, y, sel
     heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
     y = project_output(heads, wo, output_scale)
-    return cache, y, selected_tokens(blocks, lengths, 2048, 4)
+    return cache, y, sel
+
+
+def _attend_mixed_dcp(
+    q_pair: jax.Array,
+    blocks: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    main: jax.Array,
+    cache: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    dcp_size: int,
+    max_query_len: int,
+    mask_max_len: int,
+    k_scale: float,
+    v_scale: float,
+    main_slot: int,
+    return_selected: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    tokens = len(q_pair)
+    common = dict(
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        dcp=(dcp_rank, dcp_size),
+        return_lse=True,
+    )
+    sel = (
+        selected_tokens(blocks, lengths, 2048, 4)
+        if return_selected
+        else jnp.empty((0, 0), jnp.int32)
+    )
+    capacity = len(context) * max_query_len
+    if tokens > max(128, capacity):
+        prefix = short_request_prefix_tokens(starts, capacity)
+        live = jnp.arange(capacity) < prefix
+        out_f32, lse_f32, _ = qsa_prefill(
+            q_pair,
+            None,
+            blocks,
+            jnp.maximum(starts, prefix),
+            context,
+            main,
+            cache,
+            None,
+            mask_max_len=mask_max_len,
+            **common,
+        )
+
+        def _with_short():
+            s_out, s_lse = attention.qsa(
+                q_pair[:capacity],
+                None,
+                blocks[:capacity],
+                jnp.where(live, lengths[:capacity], 0),
+                main[req[:capacity]],
+                cache,
+                **common,
+            )
+            merged_out = out_f32.at[:capacity].set(
+                jnp.where(live[:, None, None], s_out, out_f32[:capacity])
+            )
+            merged_lse = lse_f32.at[:capacity].set(
+                jnp.where(live[:, None], s_lse, lse_f32[:capacity])
+            )
+            return merged_out, merged_lse
+
+        if isinstance(prefix, jax.core.Tracer):
+            out_f32, lse_f32 = jax.lax.cond(
+                prefix > 0, _with_short, lambda: (out_f32, lse_f32)
+            )
+        elif int(prefix) > 0:
+            out_f32, lse_f32 = _with_short()
+        return out_f32, lse_f32, sel
+    out_f32, lse_f32 = attention.qsa(
+        q_pair, None, blocks, lengths, main[req], cache, **common
+    )
+    return out_f32, lse_f32, sel
 
 
 def tp8_qsa_step(
@@ -130,6 +216,7 @@ def tp8_qsa_step(
     main_slot: int = -1,
     max_query_len: int = 1,
     mask_max_len: int = MASK_LIMIT,
+    return_selected: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """All ranks see all requests. The caller reduces the O-projection once."""
     if (compress_ratio, token_topk, norm_eps, rotary_dim) != (4, 2048, 1e-6, 64):
@@ -203,7 +290,13 @@ def tp8_qsa_step(
                 )
                 ys.append(y)
                 ids.append(chosen)
-            return cache, jnp.concatenate(ys), jnp.concatenate(ids)
+            return (
+                cache,
+                jnp.concatenate(ys),
+                jnp.concatenate(ids)
+                if return_selected
+                else jnp.empty((0, 0), jnp.int32),
+            )
 
         def mixed(cache):
             # Bound short-path metadata by the live dispatch range even
@@ -237,6 +330,7 @@ def tp8_qsa_step(
                 output_scale,
                 max_query_len=max_query_len,
                 mask_max_len=mask_max_len,
+                return_selected=return_selected,
                 **common,
             )
 
@@ -266,7 +360,12 @@ def tp8_qsa_step(
             **writes,
         )
         extra = ((0, tokens - width), (0, 0))
-        return cache, jnp.pad(y, extra), jnp.pad(ids, extra, constant_values=-1)
+        sel_out = (
+            jnp.pad(ids, extra, constant_values=-1)
+            if return_selected
+            else jnp.empty((0, 0), jnp.int32)
+        )
+        return cache, jnp.pad(y, extra), sel_out
 
     # One transfer per 128-token tile requires a page-aligned tile origin.
     # The runtime prefix may be anywhere in the allocated page table.
@@ -410,6 +509,7 @@ def tp8_qsa_token_attend_step(
     main_slot: int = -1,
     max_query_len: int = 1,
     mask_max_len: int = MASK_LIMIT,
+    return_selected: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Attend all tokens with all-gathered Top-512 block IDs on local TP8 KV planes."""
     if (compress_ratio, token_topk) != (4, 2048):
@@ -432,5 +532,248 @@ def tp8_qsa_token_attend_step(
         k_scale=k_scale,
         v_scale=v_scale,
         main_slot=main_slot,
+        return_selected=return_selected,
     )
     return y, selected
+
+
+def tp8_qsa_dcp_select_step(
+    hidden: jax.Array,
+    wqg: jax.Array,
+    wk: jax.Array,
+    wv: jax.Array,
+    wi: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    dcp_rank: jax.Array,
+    qg_scale: jax.Array | None = None,
+    key_scale: jax.Array | None = None,
+    value_scale: jax.Array | None = None,
+    index_scale: jax.Array | None = None,
+    compress_ratio: int = 4,
+    token_topk: int = 2048,
+    norm_eps: float = 1e-6,
+    rotary_dim: int = 64,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Write owned DCP-2 plane-major KV + indexer caches, project Q/G and score."""
+    if (compress_ratio, token_topk, norm_eps, rotary_dim) != (4, 2048, 1e-6, 64):
+        raise ValueError("Unsupported TP8 QSA indexer or rotary geometry")
+    main = main_table.reshape(len(context), -1)
+    comp = compressed_table.reshape(len(context), -1)
+    ring = ring_ids.reshape(len(context), -1)[:, 0]
+    dummy_wo = jnp.zeros((768, 2560), jnp.bfloat16)
+    weights = Weights(wqg, wk, wv, wi, dummy_wo, nq, nk, niq, nik)
+    weights.validate((qg_scale, key_scale, value_scale, index_scale, None))
+    cache, iq, req, lengths = kv_prefill.project_and_write(
+        hidden,
+        weights.kv,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring,
+        main,
+        comp,
+        scales=(key_scale, value_scale, index_scale),
+        max_query_len=max_query_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        compressed_slot=compressed_slot,
+        dcp=(dcp_rank, dcp_size),
+    )
+    q, g = query_gate(hidden, wqg, nq, positions, trig, scale=qg_scale)
+    blocks = select_blocks(
+        iq,
+        cache,
+        lengths,
+        comp,
+        req,
+        starts,
+        context,
+        ratio=4,
+        block_topk=512,
+        slot=compressed_slot,
+        max_query_len=max_query_len,
+    )
+    return cache, q, g, lengths, req, blocks
+
+
+def tp8_qsa_token_select_dcp_step(
+    hidden: jax.Array,
+    wqg: jax.Array,
+    wk: jax.Array,
+    wv: jax.Array,
+    wi: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shard_index: jax.Array,
+    dcp_rank: jax.Array,
+    qg_scale: jax.Array | None = None,
+    key_scale: jax.Array | None = None,
+    value_scale: jax.Array | None = None,
+    index_scale: jax.Array | None = None,
+    compress_ratio: int = 4,
+    token_topk: int = 2048,
+    norm_eps: float = 1e-6,
+    rotary_dim: int = 64,
+    shard_size: int = 8,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Write owned DCP-2 plane-major KV + indexer caches and score this token shard."""
+    if (compress_ratio, token_topk, norm_eps, rotary_dim) != (4, 2048, 1e-6, 64):
+        raise ValueError("Unsupported TP8 QSA indexer or rotary geometry")
+    main = main_table.reshape(len(context), -1)
+    comp = compressed_table.reshape(len(context), -1)
+    ring = ring_ids.reshape(len(context), -1)[:, 0]
+    dummy_wo = jnp.zeros((768, 2560), jnp.bfloat16)
+    weights = Weights(wqg, wk, wv, wi, dummy_wo, nq, nk, niq, nik)
+    weights.validate((qg_scale, key_scale, value_scale, index_scale, None))
+    cache, iq, req, lengths = kv_prefill.project_and_write(
+        hidden,
+        weights.kv,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring,
+        main,
+        comp,
+        scales=(key_scale, value_scale, index_scale),
+        max_query_len=max_query_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        compressed_slot=compressed_slot,
+        dcp=(dcp_rank, dcp_size),
+    )
+    q, g = query_gate(hidden, wqg, nq, positions, trig, scale=qg_scale)
+
+    def _select(q_shard, *, lengths, req, starts, context, max_query_len):
+        return select_blocks(
+            q_shard,
+            cache,
+            lengths,
+            comp,
+            req,
+            starts,
+            context,
+            ratio=4,
+            block_topk=512,
+            slot=compressed_slot,
+            max_query_len=max_query_len,
+        )
+
+    blocks = token_shard_selection(
+        _select,
+        iq,
+        lengths,
+        req,
+        starts,
+        context,
+        max_query_len,
+        (shard_index, shard_size),
+    )
+    return cache, q, g, lengths, req, blocks
+
+
+def tp8_qsa_dcp_attend_step(
+    q_pair: jax.Array,
+    blocks: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    main_table: jax.Array,
+    pool: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int = 4,
+    token_topk: int = 2048,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    mask_max_len: int = MASK_LIMIT,
+    return_selected: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Attend pair queries against this DCP rank's owned plane-major KV pages."""
+    if (compress_ratio, token_topk) != (4, 2048):
+        raise ValueError("Unsupported TP8 QSA attention geometry")
+    main = main_table.reshape(len(context), -1)
+    return _attend_mixed_dcp(
+        q_pair,
+        blocks,
+        lengths,
+        req,
+        starts,
+        context,
+        main,
+        pool,
+        dcp_rank,
+        dcp_size=dcp_size,
+        max_query_len=max_query_len,
+        mask_max_len=mask_max_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        return_selected=return_selected,
+    )
+
+
+def tp8_qsa_dcp_combine_own_project_step(
+    out_mine: jax.Array,
+    lse_mine: jax.Array,
+    gate: jax.Array,
+    wo: jax.Array,
+    output_scale: jax.Array | None = None,
+) -> jax.Array:
+    """Merge pair partials for local heads, gate, and run BF16/FP8 O-projection."""
+    gated = dcp_combine_own(out_mine, lse_mine, gate)
+    return project_output(gated, wo, output_scale)
+
+
+def tp8_qsa_dcp_combine_full_project_step(
+    out_pair: jax.Array,
+    lse_pair: jax.Array,
+    gate: jax.Array,
+    dcp_rank: jax.Array,
+    wo: jax.Array,
+    output_scale: jax.Array | None = None,
+) -> jax.Array:
+    """Merge gathered pair partials for local heads, gate, and run O-projection."""
+    gated = dcp_combine(out_pair, lse_pair, gate, dcp_rank)
+    return project_output(gated, wo, output_scale)
