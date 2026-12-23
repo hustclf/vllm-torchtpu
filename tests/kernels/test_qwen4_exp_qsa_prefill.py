@@ -987,7 +987,7 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(tokens, aligned_single, knb):
         # DCP-2 execution across rank 0 and rank 1.
         outs_f32, lses_f32, sels_dcp = [], [], []
         for rk in range(2):
-            out_r, lse_r, sel_r = serving.tp8_qsa_dcp_attend_step(
+            _, out_r, lse_r, sel_r = serving.tp8_qsa_dcp_attend_step(
                 jnp.asarray(q_pair),
                 jnp.asarray(ids),
                 jnp.asarray(lengths_np),

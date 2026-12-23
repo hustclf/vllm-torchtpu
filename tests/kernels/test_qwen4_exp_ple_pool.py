@@ -1131,7 +1131,8 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
                             serving.tp8_qsa_token_attend_step,
                             max_query_len=4,
                             main_slot=1,
-                        )
+                        ),
+                        donate_argnums=(8,),
                     )
                     .lower(*att_args)
                     .compile()
@@ -1216,7 +1217,8 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
                         serving.tp8_qsa_token_attend_step,
                         max_query_len=4,
                         main_slot=1,
-                    )
+                    ),
+                    donate_argnums=(8,),
                 )
                 .lower(*fp8_att)
                 .compile()
@@ -1326,7 +1328,8 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
                             main_slot=1,
                             return_selected=ret_sel,
                             key_norm_bound=knb,
-                        )
+                        ),
+                        donate_argnums=(7,),
                     )
                     .lower(*dcp_att_args)
                     .compile()
@@ -1358,4 +1361,159 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
             )
             assert c_comb_own is not None and c_comb_full is not None
             del c_comb_own, c_comb_full
+        jax.clear_caches()
+
+        # Compile a 2-layer x 2-half SP_MICROBATCH_OVERLAP graph on the full
+        # 66.12 GiB c32 unified pool (`135,414` pages) where Half A and Half B
+        # take independent hidden inputs (`h_a`, `h_b`) and chain `pool` across
+        # `token_select_dcp -> dcp_attend -> next half`. Without `pool` donation
+        # through `tp8_qsa_dcp_attend_step`, XLA clones `pool` (`3 x 66.12 GiB =
+        # 198.35 GiB > 94.74 GiB` CompileTimeHbmOom); with `pool` donation, HLO
+        # temporaries stay well below 4 GiB.
+        big_pool_st = st((135414, 512, 1, 4, 256), fp8)
+        tsel_jit = jax.jit(
+            functools.partial(
+                serving.tp8_qsa_token_select_dcp_step,
+                shard_size=8,
+                dcp_size=2,
+                max_query_len=4,
+                main_slot=1,
+                compressed_slot=3,
+            ),
+            donate_argnums=(11,),
+        )
+        datt_jit = jax.jit(
+            functools.partial(
+                serving.tp8_qsa_dcp_attend_step,
+                dcp_size=2,
+                max_query_len=4,
+                main_slot=1,
+                return_selected=False,
+                key_norm_bound=28.0,
+            ),
+            donate_argnums=(7,),
+        )
+        comb_jit = jax.jit(serving.tp8_qsa_dcp_combine_own_project_step)
+
+        def sp_microbatch_two_layers(
+            pool,
+            h_a,
+            h_b,
+            wqg,
+            wk,
+            wv,
+            wi,
+            wo,
+            nq,
+            nk,
+            niq,
+            nik,
+            pos_a,
+            pos_b,
+            trig,
+            starts_a,
+            ctx_a,
+            starts_b,
+            ctx_b,
+            ring_ids,
+            main_tab,
+            comp_tab,
+            shard_idx,
+            dcp_rk,
+            s_qg,
+            s_k,
+            s_v,
+            s_i,
+            s_o,
+        ):
+            outs = []
+            for layer_slot in range(2):
+                for h_half, pos_h, st_h, cx_h in (
+                    (h_a, pos_a, starts_a, ctx_a),
+                    (h_b, pos_b, starts_b, ctx_b),
+                ):
+                    pool, q_loc, g_loc, lens, req, l_blk = tsel_jit(
+                        h_half,
+                        wqg,
+                        wk,
+                        wv,
+                        wi,
+                        nq,
+                        nk,
+                        niq,
+                        nik,
+                        pos_h,
+                        trig,
+                        pool,
+                        st_h,
+                        cx_h,
+                        ring_ids,
+                        main_tab,
+                        comp_tab,
+                        shard_idx,
+                        dcp_rk,
+                        s_qg,
+                        s_k,
+                        s_v,
+                        s_i,
+                    )
+                    blocks = jnp.tile(l_blk, (8, 1))
+                    q_pair = jnp.concatenate([q_loc, q_loc], axis=1)
+                    pool, out_p, lse_p, _ = datt_jit(
+                        q_pair,
+                        blocks,
+                        lens,
+                        req,
+                        st_h,
+                        cx_h,
+                        main_tab,
+                        pool,
+                        dcp_rk,
+                    )
+                    out_mine = out_p.reshape(-1, 2, 3, 256).transpose(1, 0, 2, 3)
+                    lse_mine = lse_p.reshape(-1, 2, 3).transpose(1, 0, 2)
+                    outs.append(comb_jit(out_mine, lse_mine, g_loc, wo, s_o))
+                h_a = h_a + outs[-2]
+                h_b = h_b + outs[-1]
+            return pool, h_a, h_b
+
+        for half_tokens in (512, 1024, 4096):
+            c_sp = (
+                jax.jit(sp_microbatch_two_layers, donate_argnums=(0,))
+                .lower(
+                    big_pool_st,
+                    st((half_tokens, 2560), bf16),
+                    st((half_tokens, 2560), bf16),
+                    st((2560, 1536), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 256), fp8),
+                    st((2560, 640), fp8),
+                    st((768, 2560), fp8),
+                    st((256,), bf16),
+                    st((256,), bf16),
+                    st((128,), bf16),
+                    st((128,), bf16),
+                    st((half_tokens,), i32),
+                    st((half_tokens,), i32),
+                    st((262144, 128), bf16),
+                    st((reqs + 1,), i32),
+                    st((reqs,), i32),
+                    st((reqs + 1,), i32),
+                    st((reqs,), i32),
+                    st((reqs,), i32),
+                    st((reqs * dcp_cols,), i32),
+                    st((reqs * cols,), i32),
+                    st((1,), i32),
+                    st((1,), i32),
+                    *scales,
+                )
+                .compile()
+            )
+            mem = c_sp.memory_analysis()
+            assert mem is not None
+            assert mem.temp_size_in_bytes < 4 * (1024**3), (
+                f"half_tokens={half_tokens} HLO temp_size_in_bytes="
+                f"{mem.temp_size_in_bytes} exceeds 4 GiB budget"
+            )
+            del c_sp
             jax.clear_caches()

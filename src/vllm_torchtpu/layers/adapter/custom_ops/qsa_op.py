@@ -317,6 +317,7 @@ def _tp8_token_shard_ops():
     attend = pallas.jax_op(
         "qwen4_exp::tp8_qsa_token_attend",
         tp8_qsa_token_attend_step,
+        donate_argnums=(8,),
     )
 
     @attend.register_fake
@@ -340,13 +341,13 @@ def _tp8_token_shard_ops():
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
         return_selected=True,
-        key_norm_bound=None,
     ):
         tokens = q.shape[0]
         sel_shape = (
             (tokens, token_topk + compress_ratio - 1) if return_selected else (0, 0)
         )
         return (
+            torch.empty_like(pool),
             q.new_empty((tokens, wo.shape[1]), dtype=torch.bfloat16),
             lengths.new_empty(sel_shape, dtype=torch.int32),
         )
@@ -421,7 +422,9 @@ def build_tp8_qsa_token_shard_op(tp_group):
             )
             if name in kwargs
         }
-        return attend(*attend_args, **attend_kw)
+        updated, output, selected = attend(*attend_args, **attend_kw)
+        pool.copy_(updated)
+        return output, selected
 
     return run
 
@@ -549,6 +552,7 @@ def _tp8_dcp_ops():
     attend = pallas.jax_op(
         "qwen4_exp::tp8_qsa_dcp_attend",
         tp8_qsa_dcp_attend_step,
+        donate_argnums=(7,),
     )
 
     @attend.register_fake
@@ -578,6 +582,7 @@ def _tp8_dcp_ops():
             (tokens, token_topk + compress_ratio - 1) if return_selected else (0, 0)
         )
         return (
+            torch.empty_like(pool),
             q_pair.new_empty((tokens, nh, dim), dtype=torch.bfloat16),
             q_pair.new_empty((tokens, nh), dtype=torch.float32),
             lengths.new_empty(sel_shape, dtype=torch.int32),
@@ -687,7 +692,7 @@ def build_tp8_qsa_dcp_op(pair_group, size: int = 2):
             )
             if name in kwargs
         }
-        out_f32, lse_f32, selected = attend(
+        updated, out_f32, lse_f32, selected = attend(
             q_pair,
             blocks,
             lengths,
@@ -700,6 +705,7 @@ def build_tp8_qsa_dcp_op(pair_group, size: int = 2):
             dcp_size=size,
             **attend_kw,
         )
+        pool.copy_(updated)
         output = _tp8_dcp_finish(
             out_f32,
             lse_f32,
@@ -774,7 +780,7 @@ def build_tp8_qsa_token_shard_dcp_op(tp_group, pair_group, size: int = 2):
             )
             if name in kwargs
         }
-        out_f32, lse_f32, selected = attend(
+        updated, out_f32, lse_f32, selected = attend(
             q_pair,
             blocks,
             lengths,
@@ -787,6 +793,7 @@ def build_tp8_qsa_token_shard_dcp_op(tp_group, pair_group, size: int = 2):
             dcp_size=size,
             **attend_kw,
         )
+        pool.copy_(updated)
         output = _tp8_dcp_finish(
             out_f32,
             lse_f32,

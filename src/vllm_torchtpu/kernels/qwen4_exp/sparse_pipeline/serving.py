@@ -96,9 +96,11 @@ def _attend_mixed(
             y = jax.lax.cond(prefix > 0, _with_short, lambda: y)
         elif int(prefix) > 0:
             y = _with_short()
+        cache, y = jax.lax.optimization_barrier((cache, y))
         return cache, y, sel
     heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
     y = project_output(heads, wo, output_scale)
+    cache, y = jax.lax.optimization_barrier((cache, y))
     return cache, y, sel
 
 
@@ -121,7 +123,7 @@ def _attend_mixed_dcp(
     main_slot: int,
     return_selected: bool = True,
     key_norm_bound: float | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     tokens = len(q_pair)
     common = dict(
         k_scale=k_scale,
@@ -139,7 +141,7 @@ def _attend_mixed_dcp(
     if tokens > max(128, capacity):
         prefix = short_request_prefix_tokens(starts, capacity)
         live = jnp.arange(capacity) < prefix
-        out_f32, lse_f32, _ = qsa_prefill(
+        out_f32, lse_f32, cache = qsa_prefill(
             q_pair,
             None,
             blocks,
@@ -177,11 +179,15 @@ def _attend_mixed_dcp(
             )
         elif int(prefix) > 0:
             out_f32, lse_f32 = _with_short()
-        return out_f32, lse_f32, sel
+        cache, out_f32, lse_f32 = jax.lax.optimization_barrier(
+            (cache, out_f32, lse_f32)
+        )
+        return cache, out_f32, lse_f32, sel
     out_f32, lse_f32 = attention.qsa(
         q_pair, None, blocks, lengths, main[req], cache, **common
     )
-    return out_f32, lse_f32, sel
+    cache, out_f32, lse_f32 = jax.lax.optimization_barrier((cache, out_f32, lse_f32))
+    return cache, out_f32, lse_f32, sel
 
 
 def tp8_qsa_step(
@@ -512,12 +518,12 @@ def tp8_qsa_token_attend_step(
     max_query_len: int = 1,
     mask_max_len: int = MASK_LIMIT,
     return_selected: bool = True,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Attend all tokens with all-gathered Top-512 block IDs on local TP8 KV planes."""
     if (compress_ratio, token_topk) != (4, 2048):
         raise ValueError("Unsupported TP8 QSA attention geometry")
     main = main_table.reshape(len(context), -1)
-    _, y, selected = _attend_mixed(
+    return _attend_mixed(
         q,
         g,
         blocks,
@@ -536,7 +542,6 @@ def tp8_qsa_token_attend_step(
         main_slot=main_slot,
         return_selected=return_selected,
     )
-    return y, selected
 
 
 def tp8_qsa_dcp_select_step(
@@ -732,7 +737,7 @@ def tp8_qsa_dcp_attend_step(
     mask_max_len: int = MASK_LIMIT,
     return_selected: bool = True,
     key_norm_bound: float | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Attend pair queries against this DCP rank's owned plane-major KV pages."""
     if (compress_ratio, token_topk) != (4, 2048):
         raise ValueError("Unsupported TP8 QSA attention geometry")

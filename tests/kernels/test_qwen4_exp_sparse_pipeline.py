@@ -1591,7 +1591,7 @@ def test_tp8_token_shard_8way_parity_at_r31(monkeypatch, fp8_weights):
                     rq_r,
                 )
         gathered_blocks = jnp.concatenate(shard_blocks, axis=0)
-        got_y, got_sel = serving.tp8_qsa_token_attend_step(
+        out_pool, got_y, got_sel = serving.tp8_qsa_token_attend_step(
             q_out,
             g_out,
             gathered_blocks,
@@ -2022,7 +2022,7 @@ def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu(monkeypatch):
                 shard_blocks.append(blk_r)
                 if r_idx == 0:
                     out_pool, q_o, g_o, l_o, rq_o = p_r, q_r, g_r, l_r, rq_r
-            got_y, got_sel = serving.tp8_qsa_token_attend_step(
+            out_pool, got_y, got_sel = serving.tp8_qsa_token_attend_step(
                 q_o,
                 g_o,
                 jnp.concatenate(shard_blocks, axis=0),

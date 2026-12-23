@@ -436,3 +436,210 @@ def test_steady_decode_fast_paths_for_read_offsets_and_adapter(monkeypatch):
         out3["main_block_table"] is out2["main_block_table"] is out1["main_block_table"]
     )
     assert out3["compressed_block_table"] is out2["compressed_block_table"]
+
+
+def test_tp8_qsa_sp_microbatch_pool_donation_single_user_chain(monkeypatch):
+    """Under AOTAutograd functionalization (the exact Stage-2 inference trace
+    before StableHLO lowering), running two independent SP microbatch halves
+    (`h_a`, `h_b`) across two layers must keep `pool` in a strict single-user
+    linear SSA chain (`select_A -> attend_A -> select_B -> attend_B -> ...`)
+    with `len(pool_node.users) == 1` at every step so XLA donates the 66 GiB
+    unified pool in-place instead of cloning `3 x 66 GiB = 198.35 GiB`."""
+    import operator
+
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE", False)
+
+    class _FakeGroup:
+        def __init__(self, world_size: int):
+            self.world_size = world_size
+            self.device_group = None
+
+        def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            return torch.cat([x] * self.world_size, dim=dim)
+
+    tp_group = _FakeGroup(8)
+    pair_group = _FakeGroup(2)
+    op_tsdcp = qsa_op.build_tp8_qsa_token_shard_dcp_op(tp_group, pair_group, size=2)
+    op_dcp = qsa_op.build_tp8_qsa_dcp_op(pair_group, size=2)
+    op_ts = qsa_op.build_tp8_qsa_token_shard_op(tp_group)
+
+    tokens = 512
+    reqs = 4
+    h_a = torch.zeros((tokens, 2560), dtype=torch.bfloat16)
+    h_b = torch.zeros((tokens, 2560), dtype=torch.bfloat16)
+    wqg = torch.zeros((2560, 1536), dtype=torch.float8_e4m3fn)
+    wk = torch.zeros((2560, 256), dtype=torch.float8_e4m3fn)
+    wv = torch.zeros((2560, 256), dtype=torch.float8_e4m3fn)
+    wi = torch.zeros((2560, 640), dtype=torch.float8_e4m3fn)
+    wo = torch.zeros((768, 2560), dtype=torch.float8_e4m3fn)
+    nq = torch.ones((256,), dtype=torch.bfloat16)
+    nk = torch.ones((256,), dtype=torch.bfloat16)
+    niq = torch.ones((128,), dtype=torch.bfloat16)
+    nik = torch.ones((128,), dtype=torch.bfloat16)
+    pos = torch.arange(tokens, dtype=torch.int32)
+    trig = torch.ones((4096, 128), dtype=torch.bfloat16)
+    pool = torch.zeros((16, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+    starts = torch.tensor([0, 128, 256, 384, 512], dtype=torch.int32)
+    ctx = torch.zeros((reqs,), dtype=torch.int32)
+    ring = torch.arange(reqs, dtype=torch.int32)
+    mtab = torch.zeros((reqs * 8,), dtype=torch.int32)
+    ctab = torch.zeros((reqs * 16,), dtype=torch.int32)
+    sqg = torch.ones((1536,), dtype=torch.float32)
+    sk = torch.ones((256,), dtype=torch.float32)
+    sv = torch.ones((256,), dtype=torch.float32)
+    si = torch.ones((640,), dtype=torch.float32)
+    so = torch.ones((2560,), dtype=torch.float32)
+    shard_idx = torch.tensor([0], dtype=torch.int32)
+    dcp_rk = torch.tensor([0], dtype=torch.int32)
+
+    for mode, runner in (
+        (
+            "tsdcp",
+            lambda p, x: op_tsdcp(
+                x,
+                wqg,
+                wk,
+                wv,
+                wi,
+                wo,
+                nq,
+                nk,
+                niq,
+                nik,
+                pos,
+                trig,
+                p,
+                starts,
+                ctx,
+                ring,
+                mtab,
+                ctab,
+                sqg,
+                sk,
+                sv,
+                si,
+                so,
+                shard_index=shard_idx,
+                dcp_rank=dcp_rk,
+                max_query_len=4,
+                main_slot=1,
+                compressed_slot=3,
+                return_selected=False,
+                key_norm_bound=28.0,
+            )[0],
+        ),
+        (
+            "dcp",
+            lambda p, x: op_dcp(
+                x,
+                wqg,
+                wk,
+                wv,
+                wi,
+                wo,
+                nq,
+                nk,
+                niq,
+                nik,
+                pos,
+                trig,
+                p,
+                starts,
+                ctx,
+                ring,
+                mtab,
+                ctab,
+                sqg,
+                sk,
+                sv,
+                si,
+                so,
+                dcp_rank=dcp_rk,
+                max_query_len=4,
+                main_slot=1,
+                compressed_slot=3,
+                return_selected=False,
+                key_norm_bound=28.0,
+            )[0],
+        ),
+        (
+            "ts",
+            lambda p, x: op_ts(
+                x,
+                wqg,
+                wk,
+                wv,
+                wi,
+                wo,
+                nq,
+                nk,
+                niq,
+                nik,
+                pos,
+                trig,
+                p,
+                starts,
+                ctx,
+                ring,
+                mtab,
+                ctab,
+                sqg,
+                sk,
+                sv,
+                si,
+                so,
+                shard_index=shard_idx,
+                max_query_len=4,
+                main_slot=1,
+                compressed_slot=3,
+                return_selected=False,
+            )[0],
+        ),
+    ):
+
+        def _make_two_layers(_run):
+            def two_layers_two_halves(p_in, xa, xb):
+                ya0 = _run(p_in, xa)
+                yb0 = _run(p_in, xb)
+                ya1 = _run(p_in, xa + ya0)
+                yb1 = _run(p_in, xb + yb0)
+                return p_in, ya1, yb1
+
+            return two_layers_two_halves
+
+        gm = make_fx(
+            torch.func.functionalize(_make_two_layers(runner)),
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )(pool, h_a, h_b)
+        p_placeholder = next(n for n in gm.graph.nodes if n.op == "placeholder")
+        cur = p_placeholder
+        qsa_pool_ops = []
+        for step_idx in range(8):
+            qsa_users = [u for u in cur.users if "tp8_qsa" in str(u.target)]
+            assert len(qsa_users) == 1, (
+                f"{mode} step {step_idx}: pool node {cur} has {len(qsa_users)} "
+                f"QSA consumers {qsa_users} (breaks XLA in-place pool donation!)"
+            )
+            qsa_node = qsa_users[0]
+            qsa_pool_ops.append(str(qsa_node.target))
+            get0 = [
+                u
+                for u in qsa_node.users
+                if u.target is operator.getitem and u.args[1] == 0
+            ]
+            assert len(get0) == 1, f"{mode}: missing updated pool output on {qsa_node}"
+            copies = [
+                u for u in get0[0].users if u.target is torch.ops.aten.copy.default
+            ]
+            assert len(copies) == 1, f"{mode}: expected aten.copy on {get0[0]}"
+            cur = copies[0]
+        assert not [u for u in cur.users if "tp8_qsa" in str(u.target)]
+        assert len(qsa_pool_ops) == 8, (
+            f"{mode}: expected 8 pool steps, got {qsa_pool_ops}"
+        )
