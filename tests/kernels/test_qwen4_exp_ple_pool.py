@@ -1001,11 +1001,13 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     assert cos >= 0.99995, cos
 
 
-@pytest.mark.parametrize("tokens", [4, 8, 16, 24, 32, 48, 64, 96, 128])
-def test_pooled_ple_uniform_tpu7x_aot_compile_all_buckets_cpu(tokens):
-    """Run real offline TPU v7x (`tpu7x:2x2x1`) XLA + Mosaic + 32.00 MiB scoped-VMEM
-    AOT compilation on CPU across all c32 whole-step buckets `b4..b128` so any
-    BF16 `(16, 128)` alignment error (`E2003`) or VMEM overflow fails on CPU."""
+def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
+    """Run real offline TPU v7x (`tpu7x:2x2x1`, 8 TensorCores) XLA + Mosaic +
+    32.00 MiB scoped-VMEM AOT compilation in a single worker process (avoiding
+    `/tmp/libtpu_lockfile` contention under `pytest -n 8`) across:
+    1) all 9 `pooled_ple_uniform` whole-step buckets `b4..b128` (`10240` ch),
+    2) all 17 `c32` `tp8_qsa_step`, `tp8_qsa_token_select_step`, and
+       `tp8_qsa_token_attend_step` buckets `4..8192` (`61.57 GiB` pool)."""
     import importlib.util
 
     if importlib.util.find_spec("libtpu") is None:
@@ -1014,36 +1016,147 @@ def test_pooled_ple_uniform_tpu7x_aot_compile_all_buckets_cpu(tokens):
     from jax.experimental import topologies
 
     from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
 
     topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
+    mesh8 = jax.sharding.Mesh(topo.devices, ("tp",))
     dev0 = topo.devices[0]
     st = jax.ShapeDtypeStruct
     rows, channels, streams = 32, 10240, 4
     with jax.default_device(dev0):
-        compiled = (
-            jax.jit(
-                functools.partial(
-                    pooled_ple_uniform, eps=1e-6, dilation=3, state_len=9
-                ),
-                donate_argnums=(0, 8),
+        for tokens in (4, 8, 16, 24, 32, 48, 64, 96, 128):
+            compiled = (
+                jax.jit(
+                    functools.partial(
+                        pooled_ple_uniform, eps=1e-6, dilation=3, state_len=9
+                    ),
+                    donate_argnums=(0, 8),
+                )
+                .lower(
+                    st((tokens, channels), jnp.bfloat16),
+                    st((tokens, channels), jnp.bfloat16),
+                    st((tokens, streams), jnp.float32),
+                    st((tokens, channels // streams), jnp.bfloat16),
+                    st((channels,), jnp.bfloat16),
+                    st((channels,), jnp.bfloat16),
+                    st((channels,), jnp.bfloat16),
+                    st((channels, 4), jnp.bfloat16),
+                    st((128, 512, 1, 4, 256), jnp.float8_e4m3fn),
+                    st((rows + 1,), jnp.int32),
+                    st((rows,), jnp.int32),
+                    st((rows,), jnp.bool_),
+                    st((rows,), jnp.int32),
+                    st((rows, 4), jnp.int32),
+                    st((rows,), jnp.bool_),
+                )
+                .compile()
             )
-            .lower(
-                st((tokens, channels), jnp.bfloat16),
-                st((tokens, channels), jnp.bfloat16),
-                st((tokens, streams), jnp.float32),
-                st((tokens, channels // streams), jnp.bfloat16),
-                st((channels,), jnp.bfloat16),
-                st((channels,), jnp.bfloat16),
-                st((channels,), jnp.bfloat16),
-                st((channels, 4), jnp.bfloat16),
-                st((128, 512, 1, 4, 256), jnp.float8_e4m3fn),
-                st((rows + 1,), jnp.int32),
-                st((rows,), jnp.int32),
-                st((rows,), jnp.bool_),
-                st((rows,), jnp.int32),
-                st((rows, 4), jnp.int32),
-                st((rows,), jnp.bool_),
+            assert compiled is not None
+
+    fp8, bf16, f32, i32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32, jnp.int32
+    reqs, cols = 32, 515
+    pool_st = st((117438, 512, 1, 4, 256), fp8)
+    scales = (
+        st((1536,), f32),
+        st((256,), f32),
+        st((256,), f32),
+        st((640,), f32),
+        st((2560,), f32),
+    )
+    all_buckets = (
+        4,
+        8,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        256,
+        384,
+        512,
+        1024,
+        2048,
+        3072,
+        4096,
+        8192,
+    )
+    with jax.default_device(dev0), jax.sharding.use_mesh(mesh8):
+        for tokens in all_buckets:
+            args = (
+                st((tokens, 2560), bf16),
+                st((2560, 1536), fp8),
+                st((2560, 256), fp8),
+                st((2560, 256), fp8),
+                st((2560, 640), fp8),
+                st((768, 2560), fp8),
+                st((256,), bf16),
+                st((256,), bf16),
+                st((128,), bf16),
+                st((128,), bf16),
+                st((tokens,), i32),
+                st((262144, 128), bf16),
+                pool_st,
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs,), i32),
+                st((reqs * cols,), i32),
+                st((reqs * cols,), i32),
+                *scales,
             )
-            .compile()
-        )
-    assert compiled is not None
+            c_step = (
+                jax.jit(
+                    functools.partial(
+                        serving.tp8_qsa_step,
+                        max_query_len=4,
+                        main_slot=1,
+                        compressed_slot=3,
+                    ),
+                    donate_argnums=(12,),
+                )
+                .lower(*args)
+                .compile()
+            )
+            assert c_step is not None
+            if tokens >= 64:
+                sel_args = (*args[:5], *args[6:18], st((1,), i32), *scales[:4])
+                c_sel = (
+                    jax.jit(
+                        functools.partial(
+                            serving.tp8_qsa_token_select_step,
+                            shard_size=8,
+                            max_query_len=4,
+                            main_slot=1,
+                            compressed_slot=3,
+                        ),
+                        donate_argnums=(11,),
+                    )
+                    .lower(*sel_args)
+                    .compile()
+                )
+                att_args = (
+                    st((tokens, 3, 256), bf16),
+                    st((tokens, 3, 256), bf16),
+                    st((tokens, 512), i32),
+                    st((tokens,), i32),
+                    st((tokens,), i32),
+                    st((reqs + 1,), i32),
+                    st((reqs,), i32),
+                    st((reqs * cols,), i32),
+                    pool_st,
+                    st((768, 2560), fp8),
+                    scales[4],
+                )
+                c_att = (
+                    jax.jit(
+                        functools.partial(
+                            serving.tp8_qsa_token_attend_step,
+                            max_query_len=4,
+                            main_slot=1,
+                        )
+                    )
+                    .lower(*att_args)
+                    .compile()
+                )
+                assert c_sel is not None and c_att is not None
