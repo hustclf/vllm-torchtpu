@@ -384,8 +384,12 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 "QWEN4_EXP_PREFILL_SP_PAD_HC",
                 "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS",
                 "VLLM_TPU_MK_DRAFT_HC_FP8",
+                "FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP",
             ):
                 os.environ.setdefault(_knob, "1")
+        from . import sequence_parallel as sp
+
+        sp.maybe_default_fold_align()
         qwen = vllm_config.additional_config.get("qwen4_exp", {})
         if qwen.get("engram_config", {}).get("cpu_offload", False):
             # Host PLE lookup stays eager; its device producer and decoder

@@ -694,7 +694,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     token_shard=envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD,
                     write_sink=False,
                     **(
-                        {"return_selected": False}
+                        {
+                            "return_selected": getattr(
+                                self.self_attn, "_selection_sink", None
+                            )
+                            is not None
+                        }
                         if getattr(self.self_attn, "tp8_pipeline", False)
                         else {}
                     ),
@@ -1755,6 +1760,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
+        sp.maybe_default_fold_align()
         # Only PD peers compare weight fingerprints; host offload stays local.
         self._pd_weight_identity_enabled = pd_transfer_enabled(vllm_config)
         self.pd_loaded_weight_identity: str | None = None
@@ -1782,6 +1788,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                     self.model.sp_pad_rows = rows
                 rows = sp.ROW_ALIGNMENT
             rows = self._sp_microbatch_rows(vllm_config, tp_size, rows)
+            self._drop_unused_sp_exit_replicas()
             eligible = partial(
                 sp.sequence_parallel_eligible, tp_size=tp_size, rows=rows
             )
@@ -1870,6 +1877,30 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         if not sp.microbatch_enabled():
             return rows
         return mb_rows
+
+    def _drop_unused_sp_exit_replicas(self) -> int:
+        """Drop replicated ``attn_out_full`` modules when SP micro-batching is on.
+
+        Under ``VLLM_TPU_SP_MICROBATCH_OVERLAP``, every sequence-parallel forward
+        takes ``_attention_in_halves`` (TP-sliced ``out_proj`` / ``o_proj`` plus
+        reduce-scatter) and never reads ``attn_out_full`` from
+        ``QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL``, reclaiming HBM for the unified
+        KV/Mamba pool before weight loading and HBM sizing.
+        """
+        if not sp.microbatch_enabled():
+            return 0
+        dropped = 0
+        for layer in getattr(self.model, "layers", ()):
+            if getattr(layer, "attn_out_full", None) is not None:
+                layer.attn_out_full = None
+                dropped += 1
+        if dropped:
+            logger.info(
+                "Dropped %d unused attn_out_full replicas under "
+                "VLLM_TPU_SP_MICROBATCH_OVERLAP.",
+                dropped,
+            )
+        return dropped
 
     def forward(self, input_ids, positions, inputs_embeds=None, **kwargs):
         # The route reads the padded bucket size outside both compiled graphs.

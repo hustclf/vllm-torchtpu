@@ -228,6 +228,7 @@ def build_tp8_qsa_op():
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
         return_selected=True,
+        key_norm_bound=None,
     ):
         sel_shape = (
             (hidden.shape[0], token_topk + compress_ratio - 1)
@@ -339,6 +340,7 @@ def _tp8_token_shard_ops():
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
         return_selected=True,
+        key_norm_bound=None,
     ):
         tokens = q.shape[0]
         sel_shape = (
@@ -569,6 +571,7 @@ def _tp8_dcp_ops():
         max_query_len=1,
         mask_max_len=MASK_LIMIT,
         return_selected=True,
+        key_norm_bound=None,
     ):
         tokens, nh, dim = q_pair.shape
         sel_shape = (
@@ -680,6 +683,7 @@ def build_tp8_qsa_dcp_op(pair_group, size: int = 2):
                 "max_query_len",
                 "mask_max_len",
                 "return_selected",
+                "key_norm_bound",
             )
             if name in kwargs
         }
@@ -766,6 +770,7 @@ def build_tp8_qsa_token_shard_dcp_op(tp_group, pair_group, size: int = 2):
                 "max_query_len",
                 "mask_max_len",
                 "return_selected",
+                "key_norm_bound",
             )
             if name in kwargs
         }

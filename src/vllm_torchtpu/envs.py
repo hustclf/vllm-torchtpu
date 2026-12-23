@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP: bool = False
     FUSED_MOE_DECODE_KERNEL_FOLD: str = "off"
     FUSED_MOE_DECODE_EXACT_WIDTH: bool = False
     FUSED_MOE_DECODE_KERNEL_PADDING_MASK: bool = False
@@ -867,7 +868,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/qwen4_exp/main_write.py): one DMA per run of consecutive rows
     # (power-of-two pieces), all in flight, instead of per-row DMAs in every
     # 128-token tile that is not page aligned and fully valid.
-    "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool("VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True),
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool(
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True
+    ),
     # With VLLM_TPU_QSA_MAIN_RUN_WRITE: steps with fewer rows keep the tiled writers.
     "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS": env_nonnegative_int(
         "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS", 512
@@ -1193,11 +1196,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ALPHA: also fall back when a group's union exceeds this fraction of its
     # visible groups (0 = off). QK16: QK as one BF16 MXU pass (exact operands,
     # power-of-two score scales only).
-    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str("VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
         "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
     ),
-    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_QK16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_QK16"),
     # RUN_TABLES (with LISTED; parked): the walk issued from SparseCore run tables.
     "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool(
@@ -1254,7 +1261,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the walk's win depends on the block-sparse kernel's page coverage too,
     # which DCP_COST models (j-9a871b0e, 8K chunk / 75K context: a 20% union
     # spread over every page walks 1.37x faster, a 10% page-local one 0.76x).
-    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6
+    ),
     # DCP_COST (with DCP_PRECHECK; "" / "off" = alpha only): ms per 1024-row
     # block "walk_fixed,walk_per_group,sparse_fixed,sparse_per_page"; the
     # precheck's sample takes the walk only when its modelled walk time is
@@ -1280,8 +1289,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers copy the DCP op's `selected` into a buffer; the runner reads it
     # outside the compiled step. PROBE_LAYERS: decoder layer indices (default
     # the first and the middle QSA layer).
-    "VLLM_TPU_QSA_PREFILL_UNION_PROBE": env_nonnegative_int("VLLM_TPU_QSA_PREFILL_UNION_PROBE", 0),
-    "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS": env_str("VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS", ""),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS", ""
+    ),
     # qwen4_exp QSA (unsharded indexer path): when every row's completed groups
     # fit the top-k budget, take all visible groups and skip the StreamIndex
     # scoring call (the sharded path already does). Same selected set; the
@@ -1319,7 +1332,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # groups of the token) instead of a gather; a lax.cond falls back to the
     # gather when a written row's offset is out of range (bit-identical pool).
     # Steps under pooled_qsa._PAIR_SHIFT_MIN_ROWS key rows keep the gather.
-    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool("VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"),
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool(
+        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"
+    ),
     # Whole-step megakernel decode: write all QSA layers' step tokens with
     # layer-stacked ops (one main K/V scatter, one compressed-key writer call)
     # instead of one writer sequence per layer. Steps that are not a multiple of
@@ -1328,7 +1343,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With the stacked writes: the compressed keys of all layers go out in one
     # kernel step with concurrent DMAs (`write_compressed_pairs_unique`) instead
     # of one ordered grid step per row. Same pool bytes.
-    "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"),
+    "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool(
+        "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"
+    ),
     # Whole-step stacked QSA writer: the main K/V rows, the compressed-key pairs (the
     # unique-pair writer's logic) and the ring rows + tags go out in one Pallas call
     # (`step_cache_write.write_step_cache`), phase after phase. On a uniform verify
@@ -1365,7 +1382,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel with VLLM_TPU_STAGED_WALK_STACKED: the GDN layers' metadata go
     # to the call as the walk's two stacks + a row index + the shared read offsets /
     # query_start_loc / seq_lens (6 operands instead of 5 per GDN layer). Same values.
-    "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS": env_bool("VLLM_TPU_MK_STACKED_MAMBA_OPERANDS"),
+    "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS": env_bool(
+        "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS"
+    ),
     # Whole-step megakernel: per-row-bucket tile / tunable overrides (BUCKET_TUNE in
     # qwen38_wholestep_call). Layout-only entries keep the bytes; see its comments.
     "VLLM_TPU_MK_BUCKET_TUNE": env_bool("VLLM_TPU_MK_BUCKET_TUNE"),
@@ -1461,7 +1480,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel (main call): each QSA layer copies its table rows before its HC
     # mix and issues the request loop's first loads before the projection
     # (`QSAFullStepBlock.early_loads`). Exact: scheduling only.
-    "VLLM_TPU_MK_QSA_EARLY_LOADS": env_bool("VLLM_TPU_MK_QSA_EARLY_LOADS", default=True),
+    "VLLM_TPU_MK_QSA_EARLY_LOADS": env_bool(
+        "VLLM_TPU_MK_QSA_EARLY_LOADS", default=True
+    ),
     # Whole-step megakernel (main call), at most R / 2 request slots: a core pair scores each
     # request, half its key chunks each (`QSAFullStepBlock.pair_score`). Exact with the
     # served replicated indexer state.
@@ -1863,7 +1884,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.8 whole-step megakernel (and its MTP draft): the QSA layers' page tables,
     # lengths, RoPE rows and ring reads as one Pallas call (`fused_step_inputs`) instead
     # of ~170 small XLA ops and a ring-read call; same values. 0 restores the XLA paths.
-    "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL": env_bool("VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", True),
+    "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL": env_bool(
+        "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", True
+    ),
     # Qwen4Exp PLE decode trim, same bytes: on steps of <= 8 tokens the head
     # groups' n-gram rows ride the token-embedding all-reduce as integer-valued
     # BF16 lanes (one collective instead of two).
@@ -1961,6 +1984,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    "FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP": (
+        lambda: env_bool("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP")()
+        if os.getenv("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
     ),
     # Run the fused MoE decode kernel's routing prologue (row padding, route
     # weights to per-expert coefficients, active experts, shared-gate
@@ -2619,9 +2647,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The ~2-3 ms list->ndarray copy of a ~100K-token prompt then overlaps
     # the busy loop's wait for the device instead of delaying the next
     # schedule() (the admit step's pre-prefill host gap). Same token values.
-    "VLLM_TPU_PROMPT_IDS_NDARRAY_EARLY": env_bool(
-        "VLLM_TPU_PROMPT_IDS_NDARRAY_EARLY"
-    ),
+    "VLLM_TPU_PROMPT_IDS_NDARRAY_EARLY": env_bool("VLLM_TPU_PROMPT_IDS_NDARRAY_EARLY"),
     # PrefixAwareScheduler: skip the warmth scoring (one prefix-cache lookup
     # per waiting request, every step) when no seat is free and the whole
     # queue fits the window; the admission order is unchanged.
@@ -2684,7 +2710,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # API server: count a streamed response's reasoning tokens without
     # re-parsing its tool calls (core/reasoning_count_patch.py). The full
     # re-parse is quadratic in tool-argument length and freezes the server.
-    "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool("VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"),
+    "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool(
+        "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"
+    ),
     # Main-KV DCP sparse prefill: the selection bitset kernel emits this rank's
     # words only, instead of a global bitset then an owned-word gather
     # (bit-identical).
@@ -2706,7 +2734,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Sparse prefill with lse (main-KV DCP): mask dead rows only in the padded
     # layouts; the aligned layout's kernel rows are already 0 / -inf there
     # (bit-identical, drops an f32 [T, heads, D] select per call).
-    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool("VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"),
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"
+    ),
     # QSA prefill block alignment (block_sparse_gqa_attention.run_with_padding):
     # build the aligned query / blocks / lengths / page_table with one
     # query_block-row slice per aligned block plus a fill select instead of a
@@ -2735,7 +2765,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP all-reduce of BF16 tensors with at most this many rows (0 = off): one-shot
     # all-gather + local f32 sum (tpu_communicator.TpuDeviceCommunicator.all_reduce).
     # Faster for decode-sized tensors; not bit-identical to psum.
-    "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0),
+    "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
+        "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0
+    ),
     # With VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS: that all-reduce gathers the ranks'
     # tensors with the one-shot remote-DMA all-gather
     # (kernels/collectives/oneshot_all_gather.py) instead of XLA's all-gather,
@@ -2826,7 +2858,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SUBST_IN_STEP_INPUTS": env_bool("VLLM_TPU_SUBST_IN_STEP_INPUTS"),
     # With VLLM_TPU_VERIFY_FUSED: compute the mamba read offsets inside the
     # fused verify program and apply them with one eager scatter.
-    "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool("VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"),
+    "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
+        "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
+    ),
     # With VLLM_TPU_VERIFY_FUSED: draw the bonus, accept and recover uniforms
     # as one flat torch.rand split inside the fused verify program (one eager
     # uniform program per step instead of three). Same order of values; the
@@ -2963,9 +2997,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_TPU_MAMBA_TAIL_FOLD: skip the prefill checkpoint arithmetic when no
     # request schedules more than one fold unit of tokens (every decode step);
     # no checkpoint is possible then, so the result is the same zero tensor.
-    "VLLM_TPU_PREFILL_CKPT_DECODE_SKIP": env_bool(
-        "VLLM_TPU_PREFILL_CKPT_DECODE_SKIP"
-    ),
+    "VLLM_TPU_PREFILL_CKPT_DECODE_SKIP": env_bool("VLLM_TPU_PREFILL_CKPT_DECODE_SKIP"),
     # Stage the mamba seed copies and read-offset resets after the token
     # substitution and the adapter's input program instead of before them.
     # Near a mamba block edge the seed-copy collector waits for the previous
@@ -3086,9 +3118,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # boundary, and a later prefix hit resumes from that state (PR #2821
     # c5b1c7b67). Only on steps with blocks hashed (prefix caching or a KV
     # connector).
-    "VLLM_TPU_SPEC_BOUNDARY_STATE_COPY": env_bool(
-        "VLLM_TPU_SPEC_BOUNDARY_STATE_COPY"
-    ),
+    "VLLM_TPU_SPEC_BOUNDARY_STATE_COPY": env_bool("VLLM_TPU_SPEC_BOUNDARY_STATE_COPY"),
     # GDN v3 pooled verify windows (MTP, BATCHED tiles of 2+ tokens): run
     # kernels/gdn/v3/window_tile.py, one window position and one value head
     # at a time on dense [dim / 128, 128] activations, instead of
@@ -3107,9 +3137,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # by tokens. Same integers in every slot the kernel reads, so
     # bit-identical. Plain unified pool only (not block-major, not SP
     # micro-batch halves, not internal prefill checkpoints).
-    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool(
-        "VLLM_TPU_GDN_STEP_KERNEL_METADATA"
-    ),
+    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool("VLLM_TPU_GDN_STEP_KERNEL_METADATA"),
     # Non-greedy MTP verify steps whose requests all keep top_k <= 48 (or are
     # greedy) keep each rank's LM-head vocab shard instead of all-gathering
     # the logits: one program takes each shard's 64 largest logits per row,
@@ -3125,16 +3153,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # records with a one-shot remote-DMA all-gather (one round after a
     # barrier; kernels/collectives/oneshot_all_gather.py) instead of XLA's
     # all-gather, whose few-KiB payload costs its latency. Same values.
-    "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool(
-        "VLLM_TPU_CANDIDATE_ONESHOT_GATHER"
-    ),
+    "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool("VLLM_TPU_CANDIDATE_ONESHOT_GATHER"),
     # The MK draft step and the MTP greedy tail exchange their per-rank greedy
     # (max, index) pairs with the one-shot remote-DMA all-gather
     # (megakernel/wholestep/tail.mesh_greedy_tokens) instead of XLA's
     # all-gather, which costs its latency at this payload. Same tokens.
-    "VLLM_TPU_MK_GREEDY_ONESHOT_GATHER": env_bool(
-        "VLLM_TPU_MK_GREEDY_ONESHOT_GATHER"
-    ),
+    "VLLM_TPU_MK_GREEDY_ONESHOT_GATHER": env_bool("VLLM_TPU_MK_GREEDY_ONESHOT_GATHER"),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

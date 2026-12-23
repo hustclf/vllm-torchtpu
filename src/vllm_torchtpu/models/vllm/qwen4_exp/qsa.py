@@ -492,6 +492,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self.cache_owners: tuple[torch.Tensor, ...] = ()
         self.compressed_cache_name = prefix + ".compressed_k"
         self.main_cache_name = prefix
+        self._key_norm_bound_float: float | None = None
         self._loaded = set()
         self._op = partial(
             build_qsa_op(),
@@ -1026,6 +1027,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
         weight = k_norm.weight.detach().to("cpu", torch.float32)
         bound = math.sqrt(self.head_dim) * float((1 + weight).abs().max())
+        self._key_norm_bound_float = bound
         bsp.note_key_norm_bound(bound)
         logger.info(
             "QSA bound stabilizer: %s key norm bound %.4f (process max %.4f)",
@@ -1137,6 +1139,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 k_scale=self._k_scale_float,
                 v_scale=self._v_scale_float,
                 return_selected=need_selected,
+                **(
+                    {"key_norm_bound": self._key_norm_bound_float}
+                    if self.main_kv_dcp > 1 and self._key_norm_bound_float is not None
+                    else {}
+                ),
             )
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)

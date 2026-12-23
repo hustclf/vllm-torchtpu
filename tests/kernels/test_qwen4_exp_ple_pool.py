@@ -1316,7 +1316,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
                 pool_st,
                 st((1,), i32),
             )
-            for ret_sel in (False, True):
+            for ret_sel, knb in ((False, None), (False, 28.0), (True, 28.0)):
                 c_dcp_att = (
                     jax.jit(
                         functools.partial(
@@ -1325,6 +1325,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
                             max_query_len=4,
                             main_slot=1,
                             return_selected=ret_sel,
+                            key_norm_bound=knb,
                         )
                     )
                     .lower(*dcp_att_args)

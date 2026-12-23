@@ -120,6 +120,7 @@ def _attend_mixed_dcp(
     v_scale: float,
     main_slot: int,
     return_selected: bool = True,
+    key_norm_bound: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     tokens = len(q_pair)
     common = dict(
@@ -148,6 +149,7 @@ def _attend_mixed_dcp(
             cache,
             None,
             mask_max_len=mask_max_len,
+            key_norm_bound=key_norm_bound,
             **common,
         )
 
@@ -729,6 +731,7 @@ def tp8_qsa_dcp_attend_step(
     max_query_len: int = 1,
     mask_max_len: int = MASK_LIMIT,
     return_selected: bool = True,
+    key_norm_bound: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Attend pair queries against this DCP rank's owned plane-major KV pages."""
     if (compress_ratio, token_topk) != (4, 2048):
@@ -751,6 +754,7 @@ def tp8_qsa_dcp_attend_step(
         v_scale=v_scale,
         main_slot=main_slot,
         return_selected=return_selected,
+        key_norm_bound=key_norm_bound,
     )
 
 

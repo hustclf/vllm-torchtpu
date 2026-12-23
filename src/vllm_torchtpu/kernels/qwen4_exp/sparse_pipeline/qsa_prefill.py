@@ -810,6 +810,152 @@ def _stream_prefill(
     )
 
 
+_DCP_BUF_PAD = 4
+_BOUND_STAB_MARGIN = 1.1
+_BOUND_STAB_SHIFT = 60.0
+_BOUND_STAB_LOW_NAT = -55.0
+_BOUND_STAB_HIGH_NAT = 65.0
+
+
+def _attend_dcp_block(
+    query,
+    masks,
+    start_position,
+    interior_count,
+    tile_count,
+    dense,
+    load_tile,
+    scale_ref,
+    stab_ref,
+    maximum,
+    mass,
+    acc,
+    *,
+    dcp_rank,
+    dcp_world,
+):
+    """Two-group DCP-2 softmax with interior-tile fast path and optional bound stab."""
+    nh, q_rows = query.shape[-3], query.shape[-2]
+    groups = nh // 3
+    sub_rows = 3 * q_rows
+    q_full = query[...]
+    q_transposed = [
+        q_full[0, 3 * g : 3 * (g + 1)].reshape(sub_rows, 256).T for g in range(groups)
+    ]
+    k_scales = [
+        scale_ref[0, pl.ds(g * sub_rows, sub_rows)][None, :] for g in range(groups)
+    ]
+    v_scales = [scale_ref[1, pl.ds(g * sub_rows, sub_rows)] for g in range(groups)]
+    use_bound = stab_ref is not None
+    for g in range(groups):
+        maximum[g] = (
+            stab_ref[0, g, :]
+            if use_bound
+            else jnp.full((sub_rows,), -jnp.inf, jnp.float32)
+        )
+        mass[g] = jnp.zeros((sub_rows,), jnp.float32)
+        acc[g] = jnp.zeros((256, sub_rows), jnp.float32)
+    positions = start_position + jnp.arange(q_rows, dtype=jnp.int32)[None, :]
+    bitset_shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
+    parts = _KV // 128
+
+    def apply_tile(key, value, vis):
+        vis3 = jnp.concatenate([vis, vis, vis], axis=1)
+        raws = [
+            jnp.dot(key, q_t, preferred_element_type=jnp.float32)
+            for q_t in q_transposed
+        ]
+        if use_bound:
+            for g, raw in enumerate(raws):
+                sc = jnp.where(vis3, raw * k_scales[g] - maximum[g][None, :], -jnp.inf)
+                prob = jnp.exp2(sc)
+                w = jnp.dot(
+                    value,
+                    prob.astype(jnp.bfloat16),
+                    preferred_element_type=jnp.float32,
+                )
+                mass[g] = mass[g] + jnp.sum(prob, axis=0)
+                acc[g] = acc[g] + w
+            return
+        for g, raw in enumerate(raws):
+            sc = jnp.where(vis3, raw * k_scales[g], -jnp.inf)
+            prev_m = maximum[g]
+            high = jnp.maximum(prev_m, jnp.max(sc, axis=0))
+            safe = jnp.where(jnp.isneginf(high), 0.0, high)
+            prob = jnp.exp2(sc - safe[None, :])
+            w = jnp.dot(
+                value,
+                prob.astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+            adj = jnp.exp2(prev_m - safe)
+            maximum[g] = high
+            mass[g] = mass[g] * adj + jnp.sum(prob, axis=0)
+            acc[g] = acc[g] * adj[None, :] + w
+
+    def step_interior(slot, _):
+        tile, key, value = load_tile(slot, interior=True)
+        signs = jnp.concatenate(
+            [
+                masks[0, parts * tile + i, :][None, :] << bitset_shift
+                for i in range(parts)
+            ],
+            axis=0,
+        )
+        apply_tile(key, value, signs < 0)
+
+    def step_boundary(slot, _, *, is_dense: bool):
+        tile, key, value = load_tile(slot, interior=False)
+        global_tile = tile * dcp_world + dcp_rank
+        vis = global_tile * _KV + jnp.arange(_KV, dtype=jnp.int32)[:, None] <= positions
+        if not is_dense:
+            signs = jnp.concatenate(
+                [
+                    masks[0, parts * tile + i, :][None, :] << bitset_shift
+                    for i in range(parts)
+                ],
+                axis=0,
+            )
+            vis &= (positions < FULL_PREFIX) | (signs < 0)
+        apply_tile(key, value, vis)
+
+    lax.fori_loop(0, interior_count, step_interior, None)
+    lax.cond(
+        dense,
+        lambda: lax.fori_loop(
+            interior_count,
+            tile_count,
+            lambda i, s: step_boundary(i, s, is_dense=True),
+            None,
+        ),
+        lambda: lax.fori_loop(
+            interior_count,
+            tile_count,
+            lambda i, s: step_boundary(i, s, is_dense=False),
+            None,
+        ),
+    )
+
+    ys, lses = [], []
+    for g in range(groups):
+        m_g = mass[g]
+        safe_m = jnp.maximum(m_g, 1e-30)
+        inv_m = jnp.where(m_g > 0, v_scales[g] / safe_m, 0.0)
+        y_g = acc[g].T * inv_m[:, None]
+        for h in range(3):
+            ys.append(y_g[h * q_rows : (h + 1) * q_rows, :])
+        lses.append(
+            jnp.where(
+                m_g > 0,
+                (maximum[g] + jnp.log2(safe_m)) * math.log(2.0),
+                -jnp.inf,
+            )
+        )
+    return jnp.concatenate(ys, axis=1).astype(jnp.bfloat16), jnp.concatenate(
+        lses, axis=0
+    )
+
+
 def _attention_dcp(
     q,
     blocks,
@@ -823,12 +969,15 @@ def _attention_dcp(
     main_slot,
     k_scale,
     v_scale,
+    key_norm_bound: float | None = None,
 ):
-    """DCP-2 owned-page prefill returning (out_f32 [B*Q, H, 256], lse [B*Q, H])."""
+    """DCP-2 owned-page prefill returning (out_bf16 [B*Q, H, 256], lse [B*Q, H])."""
     rank_arr, dcp_world = dcp
     if dcp_world != 2:
         raise ValueError("TP8 QSA prefill DCP supports dcp_world=2 only")
     nh = q.shape[1]
+    groups = nh // 3
+    sub_rows = 3 * q_rows
     batch = len(plan.count)
     size = page_size(cache)
     if size != _KV:
@@ -851,6 +1000,7 @@ def _attention_dcp(
     def heads(x):
         return align(x).reshape(batch, q_rows, nh, 256).transpose(0, 2, 1, 3)
 
+    q_heads = heads(q)
     end = plan.position + plan.count
     lengths = plan.position[:, None] + jnp.arange(1, q_rows + 1)
     lengths = jnp.where(
@@ -886,7 +1036,15 @@ def _attention_dcp(
         tile_starts[None, :] < jnp.minimum(end[:, None], FULL_PREFIX)
     )
     active = (active_sparse | active_dense) & (plan.count[:, None] > 0)
-    counts = jnp.sum(active, axis=1, dtype=jnp.int32)
+    counts = jnp.where(plan.count > 0, jnp.sum(active, axis=1, dtype=jnp.int32), 0)
+    full_hist = (plan.position[:, None] >= FULL_PREFIX) & (
+        (tile_starts + _KV)[None, :] <= plan.position[:, None]
+    )
+    interior_counts = jnp.where(
+        plan.count > 0,
+        jnp.sum(active & full_hist, axis=1, dtype=jnp.int32),
+        0,
+    )
 
     def scalar_rows(x):
         n = x.shape[1]
@@ -897,156 +1055,193 @@ def _attention_dcp(
 
     tiles, tile_spec = scalar_rows(_compact_active(active))
     pages, page_spec = scalar_rows(table[plan.request])
+    pool_5d = cache.reshape(len(cache), 4, size // 4, 4, 256)
 
-    def kernel(
-        positions,
-        ends,
-        sizes,
-        dcp_rank_ref,
-        page,
-        tile_ids,
-        query,
-        compact,
-        pool,
-        scale_ref,
-        out,
-        lse_out,
-        buf,
-        sem,
-        maximum,
-        mass,
-        acc,
-        masks,
-    ):
-        b = pl.program_id(0)
-        pos = positions[b]
-        last = ends[b]
-        tile_count = sizes[b]
-        own_rank = dcp_rank_ref[0]
+    def _run_dcp(stab_in):
+        def kernel(
+            positions,
+            ends,
+            interiors,
+            sizes,
+            dcp_rank_ref,
+            page,
+            tile_ids,
+            query,
+            compact,
+            pool,
+            scale_ref,
+            stab_ref,
+            out,
+            lse_out,
+            buf,
+            sem,
+            maximum,
+            mass,
+            acc,
+            masks,
+        ):
+            b = pl.program_id(0)
+            pos = positions[b]
+            last = ends[b]
+            interior_count = interiors[b]
+            tile_count = sizes[b]
+            own_rank = dcp_rank_ref[0]
 
-        def transfer(slot, tile, limit, *, wait):
-            max_col = jnp.maximum(limit - 1, 0) // (dcp_world * size)
-            p = jnp.minimum(tile, max_col)
-            for side in range(2):
-                dma = pltpu.make_async_copy(
-                    pool.at[page[p], component + side, pl.ds(0, _KV // 4)],
-                    buf.at[slot, side, pl.ds(0, _KV // 4)],
-                    sem.at[slot, side],
+            def transfer(slot, tile, limit, *, wait):
+                max_col = jnp.maximum(limit - 1, 0) // (dcp_world * size)
+                p = jnp.minimum(tile, max_col)
+                for side in range(2):
+                    dma = pltpu.make_async_copy(
+                        pool.at[page[p], component + side, pl.ds(0, _KV // 4)],
+                        buf.at[slot, side, pl.ds(0, _KV // 4)],
+                        sem.at[slot, side],
+                    )
+                    if wait:
+                        dma.wait()
+                    else:
+                        dma.start()
+
+            def load_tile(i, *, interior: bool):
+                tile = tile_ids[i]
+
+                @pl.when(i + 1 < tile_count)
+                def prefetch():
+                    transfer((i + 1) % 2, tile_ids[i + 1], last, wait=False)
+
+                transfer(i % 2, tile, last, wait=True)
+                k = (
+                    buf[i % 2, 0, pl.ds(0, _KV // 4)]
+                    .reshape(_KV, 256)
+                    .astype(jnp.bfloat16)
                 )
-                if wait:
-                    dma.wait()
-                else:
-                    dma.start()
+                v = (
+                    buf[i % 2, 1, pl.ds(0, _KV // 4)]
+                    .reshape(_KV, 256)
+                    .astype(jnp.bfloat16)
+                )
+                if interior:
+                    return tile, k, v.T
+                g_start = (tile * dcp_world + own_rank) * _KV
+                live = jnp.arange(_KV)[:, None] + g_start < last
+                return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
 
-        def load_tile(i, dense):
-            del dense
-            tile = tile_ids[i]
+            @pl.when(tile_count == 0)
+            def empty_block():
+                out[...] = jnp.zeros((q_rows, nh * 256), jnp.bfloat16)
+                lse_out[...] = jnp.full((8, rows), -jnp.inf, jnp.float32)
 
-            @pl.when(i + 1 < tile_count)
-            def prefetch():
-                transfer((i + 1) % 2, tile_ids[i + 1], last, wait=False)
+            @pl.when(tile_count > 0)
+            def active_block():
+                masks[...] = compact[...]
+                transfer(0, tile_ids[0], last, wait=False)
+                heads_flat, lse_1d = _attend_dcp_block(
+                    query,
+                    masks,
+                    pos,
+                    interior_count,
+                    tile_count,
+                    last <= FULL_PREFIX,
+                    load_tile,
+                    scale_ref,
+                    stab_ref,
+                    maximum,
+                    mass,
+                    acc,
+                    dcp_rank=own_rank,
+                    dcp_world=dcp_world,
+                )
+                out[...] = heads_flat
+                lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
 
-            transfer(i % 2, tile, last, wait=True)
-            k = buf[i % 2, 0].reshape(_KV, 256).astype(jnp.bfloat16)
-            v = buf[i % 2, 1].reshape(_KV, 256).astype(jnp.bfloat16)
-            g_start = (tile * dcp_world + own_rank) * _KV
-            live = jnp.arange(_KV)[:, None] + g_start < last
-            return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
-
-        @pl.when(tile_count == 0)
-        def empty_block():
-            out[...] = jnp.zeros((q_rows, nh * 256), jnp.bfloat16)
-            lse_out[...] = jnp.full((8, rows), -jnp.inf, jnp.float32)
-
-        @pl.when(tile_count > 0)
-        def active_block():
-            masks[...] = compact[...]
-            transfer(0, tile_ids[0], last, wait=False)
-            heads_flat, lse_1d = _attend_block(
-                query,
-                None,
-                masks,
-                pos,
-                tile_count,
-                last <= FULL_PREFIX,
-                load_tile,
-                _KV,
-                scale_ref[0, :],
-                scale_ref[1, :],
-                maximum,
-                mass,
-                acc,
-                return_lse=True,
-                dcp_rank=own_rank,
-                dcp_world=dcp_world,
-            )
-            out[...] = heads_flat
-            lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
-
-    head_spec = pl.BlockSpec((1, nh, q_rows, 256), lambda b, *_: (b, 0, 0, 0))
-    raw_out, raw_lse = pl.pallas_call(
-        kernel,
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
-            grid=(batch,),
-            in_specs=[
-                page_spec,
-                tile_spec,
-                head_spec,
-                pl.BlockSpec((1, words, q_rows), lambda b, *_: (b, 0, 0)),
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec(scales.shape, lambda *_: (0, 0)),
-            ],
-            out_specs=(
-                pl.BlockSpec((q_rows, nh * 256), lambda b, *_: (b, 0)),
-                pl.BlockSpec((8, rows), lambda b, *_: (b, 0)),
+        head_spec = pl.BlockSpec((1, nh, q_rows, 256), lambda b, *_: (b, 0, 0, 0))
+        stab_spec = (
+            None
+            if stab_in is None
+            else pl.BlockSpec((1, groups, sub_rows), lambda b, *_: (b, 0, 0))
+        )
+        raw_out, raw_lse = pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=5,
+                grid=(batch,),
+                in_specs=[
+                    page_spec,
+                    tile_spec,
+                    head_spec,
+                    pl.BlockSpec((1, words, q_rows), lambda b, *_: (b, 0, 0)),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(scales.shape, lambda *_: (0, 0)),
+                    stab_spec,
+                ],
+                out_specs=(
+                    pl.BlockSpec((q_rows, nh * 256), lambda b, *_: (b, 0)),
+                    pl.BlockSpec((8, rows), lambda b, *_: (b, 0)),
+                ),
+                scratch_shapes=[
+                    pltpu.VMEM((2, 2, _KV // 4 + _DCP_BUF_PAD, 4, 256), cache.dtype),
+                    pltpu.SemaphoreType.DMA((2, 2)),
+                    pltpu.VMEM((groups, sub_rows), jnp.float32),
+                    pltpu.VMEM((groups, sub_rows), jnp.float32),
+                    pltpu.VMEM((groups, 256, sub_rows), jnp.float32),
+                    pltpu.VMEM((1, words, q_rows), jnp.int32),
+                ],
             ),
-            scratch_shapes=[
-                pltpu.VMEM((2, 2, _KV // 4, 4, 256), cache.dtype),
-                pltpu.SemaphoreType.DMA((2, 2)),
-                pltpu.VMEM((rows,), jnp.float32),
-                pltpu.VMEM((rows,), jnp.float32),
-                pltpu.VMEM((256, rows), jnp.float32),
-                pltpu.VMEM((1, words, q_rows), jnp.int32),
-            ],
-        ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=_VMEM_BYTES
-        ),
-        out_shape=(
-            jax.ShapeDtypeStruct((batch * q_rows, nh * 256), jnp.bfloat16),
-            jax.ShapeDtypeStruct((batch * 8, rows), jnp.float32),
-        ),
-        name="qsa_tp8_dcp_prefill",
-    )(
-        plan.position,
-        end,
-        jnp.where(plan.count > 0, counts, 0),
-        rank_1d,
-        pages,
-        tiles,
-        heads(q),
-        bits,
-        cache.reshape(len(cache), 4, size // 4, 4, 256),
-        scales,
-    )
-    lse = (
-        raw_lse[::8]
-        .reshape(batch, nh, q_rows)
-        .transpose(0, 2, 1)
-        .reshape(batch * q_rows, nh)
-    )
-    return raw_out.reshape(batch * q_rows, nh, 256), lse
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",), vmem_limit_bytes=_VMEM_BYTES
+            ),
+            out_shape=(
+                jax.ShapeDtypeStruct((batch * q_rows, nh * 256), jnp.bfloat16),
+                jax.ShapeDtypeStruct((batch * 8, rows), jnp.float32),
+            ),
+            name=(
+                "qsa_tp8_dcp_prefill_bound"
+                if stab_in is not None
+                else "qsa_tp8_dcp_prefill"
+            ),
+        )(
+            plan.position,
+            end,
+            interior_counts,
+            counts,
+            rank_1d,
+            pages,
+            tiles,
+            q_heads,
+            bits,
+            pool_5d,
+            scales,
+            stab_in,
+        )
+        lse_out = (
+            raw_lse[::8]
+            .reshape(batch, nh, q_rows)
+            .transpose(0, 2, 1)
+            .reshape(batch * q_rows, nh)
+        )
+        return raw_out.reshape(batch * q_rows, nh, 256), lse_out
+
+    if key_norm_bound is not None and key_norm_bound > 0:
+        log2_e = math.log2(math.e)
+        q_f32 = q_heads.astype(jnp.float32)
+        q_norm = jnp.sqrt(jnp.sum(q_f32 * q_f32, axis=-1))
+        stab_factor = float(key_norm_bound) * _BOUND_STAB_MARGIN * (log2_e / 16.0)
+        stab_3d = q_norm * stab_factor - (_BOUND_STAB_SHIFT * log2_e)
+        out_b, lse_b = _run_dcp(stab_3d.reshape(batch, groups, sub_rows))
+        stab_nat = stab_3d.transpose(0, 2, 1).reshape(batch * q_rows, nh) * math.log(
+            2.0
+        )
+        diff = lse_b - stab_nat
+        bad = jnp.any(
+            jnp.isfinite(lse_b)
+            & ((diff < _BOUND_STAB_LOW_NAT) | (diff > _BOUND_STAB_HIGH_NAT))
+        )
+        return lax.cond(bad, lambda: _run_dcp(None), lambda: (out_b, lse_b))
+    return _run_dcp(None)
 
 
 def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
     """Scheduled DCP-2 prefill returning (out_bf16 [T, H, 256], lse_f32 [T, H])."""
-    if tokens <= 256:
-        q_rows = 128
-    elif tokens > 1024 and tokens % 512 == 0:
-        q_rows = 512
-    else:
-        q_rows = 256
+    q_rows = 128 if (tokens <= 384 or tokens % 256 != 0) else 256
     attend = partial(attend, q_rows=q_rows)
     segments = _segments(starts, context, mask_max_len, q_rows, split_mask=False)
     offsets = segments[-1]
@@ -1060,7 +1255,33 @@ def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
         split_mask=False,
     )
 
-    def packed():
+    def packed_single(width):
+        lanes = jnp.arange(width, dtype=jnp.int32)
+        plan = schedule(lanes)
+        out_blk, lse_blk = attend(plan, aligned=False)
+        lse_pad = jnp.pad(
+            lse_blk, ((0, 0), (0, 128 - nh)), constant_values=-jnp.inf
+        ).reshape(-1, 1, 128)
+        dst = jnp.minimum(plan.first, tokens)
+        out_res = copy_row_segments(
+            out_blk.reshape(-1, nh * 2, 128),
+            jnp.zeros((tokens, nh * 2, 128), jnp.bfloat16),
+            lanes * q_rows,
+            dst,
+            plan.count,
+            max_length=q_rows,
+        )
+        lse_res = copy_row_segments(
+            lse_pad,
+            jnp.full((tokens, 1, 128), -jnp.inf, jnp.float32),
+            lanes * q_rows,
+            dst,
+            plan.count,
+            max_length=q_rows,
+        )
+        return out_res.reshape(tokens, nh, 256), lse_res[:, 0, :nh]
+
+    def packed_loop():
         width = pl.cdiv(tokens, q_rows) + 4
         lanes = jnp.arange(width, dtype=jnp.int32)
 
@@ -1114,6 +1335,13 @@ def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
                 jnp.where(live[:, None], lse_blk, -jnp.inf),
             )
 
+        def packed():
+            return lax.cond(
+                offsets[-1] <= num_blocks,
+                lambda: packed_single(num_blocks),
+                packed_loop,
+            )
+
         in_place = (
             (starts[0] == 0)
             & (offsets[-1] <= num_blocks)
@@ -1122,7 +1350,7 @@ def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
             )
         )
         return lax.cond(in_place, aligned, packed)
-    return packed()
+    return packed_loop()
 
 
 def _scheduled_prefill(
@@ -1214,11 +1442,12 @@ def qsa_prefill(
     v_scale: float | jax.Array = 1.0,
     dcp: tuple[jax.Array, int] | None = None,
     return_lse: bool = False,
+    key_norm_bound: float | None = None,
 ):
     """Return local BF16 projection partials in token order and the unchanged pool.
 
     With ``dcp=(dcp_rank, 2)`` and ``return_lse=True``, returns
-    ``(out_f32 [T, H, 256], lse_f32 [T, H], cache)`` over this rank's owned pages.
+    ``(out_bf16 [T, H, 256], lse_f32 [T, H], cache)`` over this rank's owned pages.
     """
     tokens, requests = len(q), len(context)
     if not FULL_PREFIX <= mask_max_len <= MASK_LIMIT:
@@ -1258,6 +1487,7 @@ def qsa_prefill(
             main_slot=main_slot,
             k_scale=k_scale,
             v_scale=v_scale,
+            key_norm_bound=key_norm_bound,
         )
         out_f32, lse_f32 = _scheduled_prefill_dcp(
             starts, context, tokens, mask_max_len, attend_dcp, nh

@@ -863,20 +863,24 @@ def test_partial_bucket_in_place_aligned_and_ranged_bitset_cpu(monkeypatch):
     np.testing.assert_array_equal(np.asarray(got_out[live_tokens:], np.float32), 0.0)
 
 
-@pytest.mark.parametrize("aligned_single", [False, True])
-def test_dcp2_mixed_and_prefill_parity_vs_nondcp(aligned_single):
+@pytest.mark.parametrize("knb", [None, 16.0, 0.001])
+@pytest.mark.parametrize(
+    "tokens, aligned_single", [(384, False), (1024, False), (1024, True)]
+)
+def test_dcp2_mixed_and_prefill_parity_vs_nondcp(tokens, aligned_single, knb):
     """2-rank DCP-2 (`dcp_rank=0` and `dcp_rank=1`) plane-major prefill + short
     mixed attention + LSE combine + FP8 O-projection must match non-DCP
     `_attend_mixed` across:
     - `< 512` rows where `dcp_rank=1` owns zero keys,
     - blocks straddling the 2048 dense/sparse boundary,
     - multi-page sparse history (`> 5000`) with partial 1..3-token tail groups,
-    - both `packed()` multi-request and in-place `aligned()` (`q_rows=512`) paths."""
+    - `packed_single()`, `packed_loop()`, and `aligned()` paths,
+    - online softmax (`knb=None`), `BOUND_STAB` (`knb=16.0`), and guard fallback."""
     from vllm_torchtpu.kernels.qwen4_exp.qsa import _token_metadata
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
 
-    rng = np.random.default_rng(20261224 + int(aligned_single))
-    tokens, page, slot = 1024, 512, 1
+    rng = np.random.default_rng(20261224 + int(aligned_single) + tokens)
+    page, slot = 512, 1
     pair_comp = slot * 2
     # 16 pages per request in non-DCP (8192 tokens) -> 8 columns in DCP-2.
     full_cols, dcp_cols = 16, 8
@@ -896,6 +900,10 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(aligned_single):
     if aligned_single:
         starts = np.array([0, 600, 600, 600, 600], dtype=np.int32)
         context = np.array([1900, 0, 0, 0], dtype=np.int32)
+    elif tokens == 384:
+        # Single prefill after 4 short tokens: exercises q_rows=128 + packed_single.
+        starts = np.array([0, 4, 310, 310, 310], dtype=np.int32)
+        context = np.array([10, 5201, 0, 0], dtype=np.int32)
     else:
         # Req 0: 3 short tokens (<512, rank 1 owns 0 keys!), Req 1: straddles 2048,
         # Req 2: sparse >5200, Req 3: empty.
@@ -995,6 +1003,7 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(aligned_single):
                 main_slot=slot,
                 max_query_len=4,
                 return_selected=(rk == 0),
+                key_norm_bound=knb,
             )
             assert out_r.dtype == jnp.bfloat16
             assert lse_r.dtype == jnp.float32

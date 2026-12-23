@@ -294,6 +294,20 @@ def reset_microbatch() -> None:
     _microbatch_decision = None
 
 
+def maybe_default_fold_align() -> None:
+    """Default-enable ``VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN=1`` when both
+    ``VLLM_TPU_SP_MICROBATCH_OVERLAP`` and ``VLLM_TPU_MAMBA_TAIL_FOLD`` are on
+    and ``VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN`` was not explicitly configured."""
+    if not (envs.VLLM_TPU_SP_MICROBATCH_OVERLAP and envs.VLLM_TPU_MAMBA_TAIL_FOLD):
+        return
+    if (
+        "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN" not in os.environ
+        and "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN" not in envs.__dict__
+    ):
+        os.environ["VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN"] = "1"
+        envs.__dict__.pop("VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN", None)
+
+
 def microbatch_enabled() -> bool:
     """VLLM_TPU_SP_MICROBATCH_OVERLAP, unless it cannot help or cannot run here.
 
@@ -317,10 +331,11 @@ def microbatch_enabled() -> bool:
 def _decide_microbatch() -> bool:
     if not envs.VLLM_TPU_SP_MICROBATCH_OVERLAP:
         return False
-    if envs.VLLM_TPU_QSA_TP8:
+    if envs.VLLM_TPU_QSA_TP8 and int(envs.VLLM_TPU_QSA_MAIN_KV_DCP or 0) < 2:
         logger.warning_once(
             "VLLM_TPU_SP_MICROBATCH_OVERLAP is ignored under VLLM_TPU_QSA_TP8 "
-            "(full 8K prefill chunks use the fused TP8 sparse/dense pipeline)."
+            "without VLLM_TPU_QSA_MAIN_KV_DCP>=2 (full 8K prefill chunks use "
+            "the single-step TP8 sparse/dense pipeline)."
         )
         return False
     if envs.VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF:
@@ -468,6 +483,13 @@ def init_tp_rank_buffer(device: torch.device | str) -> torch.Tensor:
         _TP_RANK_BUFFER = torch.tensor([rank], dtype=torch.int32, device=target)
         _TP_RANK_BUFFER_RANK = rank
     return _TP_RANK_BUFFER
+
+
+def reset_tp_rank_buffer() -> None:
+    """Clear the cached TP rank buffer (tests)."""
+    global _TP_RANK_BUFFER, _TP_RANK_BUFFER_RANK
+    _TP_RANK_BUFFER = None
+    _TP_RANK_BUFFER_RANK = None
 
 
 def _get_tp_rank_buffer(device: torch.device) -> torch.Tensor:
