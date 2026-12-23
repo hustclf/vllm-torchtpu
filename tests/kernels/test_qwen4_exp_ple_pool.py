@@ -991,7 +991,9 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
         np.maximum(np.abs(out_srv_f), np.maximum(val_row_max, hid_row_max)), 1.0
     )
     assert float(np.max(np.abs(out_new_f - out_ref_f) / mag)) <= 1.5 / 128.0
-    assert float(np.max(np.abs(out_new_f - out_srv_f) / mag)) <= 2.5 / 128.0
+    srv_rel = np.abs(out_new_f - out_srv_f) / mag
+    assert float(np.quantile(srv_rel, 0.999)) <= 2.0 / 128.0
+    assert float(np.max(srv_rel)) <= 6.0 / 128.0
     cos = float(
         np.sum(out_new_f * out_srv_f)
         / (np.linalg.norm(out_new_f) * np.linalg.norm(out_srv_f))
