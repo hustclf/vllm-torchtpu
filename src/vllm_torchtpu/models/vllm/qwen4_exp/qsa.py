@@ -476,9 +476,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         )
         # VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD: the token-sharded
         # indexer ops for the replicated backbone's prefill graph too.
-        self.replicated_token_shard = (
-            not self.tp8_pipeline
-            and self._replicated_token_shard_mode(tp_size, pooled, prefix)
+        self.replicated_token_shard = self._replicated_token_shard_mode(
+            tp_size, pooled, prefix
         )
         if self.token_shard or self.decode_token_shard or self.replicated_token_shard:
             # The rank as an operand of the token-sharded indexer, so every
@@ -623,7 +622,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 )
             self._tp8_op = partial(build_tp8_qsa_op(), **keywords)
             self._tp8_token_shard_op = None
-            if getattr(self, "token_shard", False):
+            if getattr(self, "token_shard", False) or getattr(
+                self, "replicated_token_shard", False
+            ):
                 from vllm.distributed import get_tp_group
 
                 from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (

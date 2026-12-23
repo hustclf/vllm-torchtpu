@@ -57,15 +57,6 @@ def _attend_mixed(
         # copying cache pages or expanding the table to T rows.
         prefix = short_request_prefix_tokens(starts, capacity)
         live = jnp.arange(capacity) < prefix
-        short_output = attention.qsa(
-            q[:capacity],
-            g[:capacity],
-            blocks[:capacity],
-            jnp.where(live, lengths[:capacity], 0),
-            main[req[:capacity]],
-            cache,
-            **common,
-        )
         y, cache = qsa_prefill(
             q,
             g,
@@ -79,8 +70,23 @@ def _attend_mixed(
             mask_max_len=mask_max_len,
             **common,
         )
-        short_output = project_output(short_output, wo, output_scale)
-        y = y.at[:capacity].set(jnp.where(live[:, None], short_output, y[:capacity]))
+
+        def _with_short():
+            short_heads = attention.qsa(
+                q[:capacity],
+                g[:capacity],
+                blocks[:capacity],
+                jnp.where(live, lengths[:capacity], 0),
+                main[req[:capacity]],
+                cache,
+                **common,
+            )
+            short_out = project_output(short_heads, wo, output_scale)
+            return y.at[:capacity].set(
+                jnp.where(live[:, None], short_out, y[:capacity])
+            )
+
+        y = jax.lax.cond(prefix > 0, _with_short, lambda: y)
         return cache, y, selected_tokens(blocks, lengths, 2048, 4)
     heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
     y = project_output(heads, wo, output_scale)

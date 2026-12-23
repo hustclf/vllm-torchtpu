@@ -1732,8 +1732,11 @@ def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, num_pages, size
             # enter the 1-KiB scalar-DMA qsa_paged_prefill_direct path.
             assert "qsa_paged_prefill_direct" not in names
 
-        # Also audit 8-way token-sharded SP graph ops for SP buckets >= 1024.
-        if tokens in (1024, 2048, 3072, 4096, 8192) and size == 512:
+        # Also audit 8-way token-sharded RP (64..512) & SP (1024..8192) ops.
+        if (
+            tokens in (64, 96, 128, 256, 384, 512, 1024, 2048, 3072, 4096, 8192)
+            and size == 512
+        ):
             sel_args = (
                 *args[:5],
                 *args[6:18],
@@ -1773,5 +1776,243 @@ def test_tp8_qsa_step_all_c32_buckets_jaxpr(tokens, fp8_weights, num_pages, size
                 )
             )(*att_args)
             att_names = _audit_closed_jaxpr_1d_smem(att_jp)
-            assert "qsa_tp8_packed_prefill" in att_names
+            if tokens > reqs * 4:
+                assert "qsa_tp8_packed_prefill" in att_names
             assert "qsa_tp8_paged" in att_names
+
+
+def test_tp8_grouped_main_write_bulk_and_partial_packets_cpu(_interpret_pallas):
+    """Verify `cache.write_tokens` and `cache.write_tokens_stacked` across full
+    32-group (`128`-token) bulk DMA packets, unaligned partial head/tail groups,
+    and multi-page crossings against an exact reference."""
+    from vllm_torchtpu.kernels.qwen4_exp.qsa import quantize_kv
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import cache
+
+    rng = np.random.default_rng(20261223)
+    num_pages, size = 10, 512
+    raw_pool = rng.integers(0, 256, (num_pages, size, 1, 4, 256), dtype=np.uint8) & 0x7F
+    pool0 = jnp.asarray(raw_pool).view(jnp.float8_e4m3fn)
+
+    def ref_write_one(pool_arr, k, v, pages, logical, slot, ks, vs):
+        out = np.asarray(pool_arr).view(np.uint8).copy()
+        comp = cache.key_component(slot)
+        kq = np.asarray(quantize_kv(k[:, 0, :], ks)).view(np.uint8)
+        vq = np.asarray(quantize_kv(v[:, 0, :], vs)).view(np.uint8)
+        pg_np, lg_np = np.asarray(pages), np.asarray(logical)
+        for idx in range(len(pg_np)):
+            p = int(pg_np[idx])
+            if 0 <= p < num_pages:
+                pos = int(lg_np[idx]) % size
+                grp, byte_lane = pos // 4, pos % 4
+                out[p, comp * (size // 4) + grp, 0, byte_lane, :] = kq[idx]
+                out[p, (comp + 1) * (size // 4) + grp, 0, byte_lane, :] = vq[idx]
+        return out
+
+    # 1) Unaligned 600-token span starting at logical offset 3 across 2 pages + padding:
+    # exercises partial head group (bulk=0), full interior 32-group packets (bulk=1),
+    # page boundary crossing, partial tail group (bulk=0), and invalid padding rows.
+    n = 640
+    live = 600
+    k = jnp.asarray(rng.normal(0, 0.4, (n, 1, 256)), jnp.bfloat16)
+    v = jnp.asarray(rng.normal(0, 0.4, (n, 1, 256)), jnp.bfloat16)
+    logical = np.zeros(n, dtype=np.int32)
+    logical[:live] = 3 + np.arange(live, dtype=np.int32)
+    page_map = np.array([2, 7], dtype=np.int32)
+    pages = np.full(n, num_pages, dtype=np.int32)
+    pages[:live] = page_map[logical[:live] // size]
+    got = cache.write_tokens(
+        pool0,
+        k,
+        v,
+        jnp.asarray(pages),
+        jnp.asarray(logical),
+        1,
+        0.5,
+        0.75,
+        requests=4,
+    )
+    want = ref_write_one(pool0, k, v, pages, logical, 1, 0.5, 0.75)
+    np.testing.assert_array_equal(np.asarray(got).view(np.uint8), want)
+
+    # 2) Stacked multi-layer write across 2 paired layers (slots 0 and 1 on same pages).
+    k2 = jnp.asarray(rng.normal(0, 0.4, (2, n, 1, 256)), jnp.bfloat16)
+    v2 = jnp.asarray(rng.normal(0, 0.4, (2, n, 1, 256)), jnp.bfloat16)
+    pages2 = jnp.stack([jnp.asarray(pages), jnp.asarray(pages)], axis=0)
+    got_stacked = cache.write_tokens_stacked(
+        pool0,
+        k2,
+        v2,
+        pages2,
+        jnp.asarray(logical),
+        (0, 1),
+        jnp.asarray([0.5, 0.25], jnp.float32),
+        jnp.asarray([0.75, 1.25], jnp.float32),
+        requests=4,
+    )
+    want2 = ref_write_one(pool0, k2[0], v2[0], pages, logical, 0, 0.5, 0.75)
+    want2 = ref_write_one(
+        jnp.asarray(want2).view(jnp.float8_e4m3fn),
+        k2[1],
+        v2[1],
+        pages,
+        logical,
+        1,
+        0.25,
+        1.25,
+    )
+    np.testing.assert_array_equal(np.asarray(got_stacked).view(np.uint8), want2)
+
+
+def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu(_interpret_pallas):
+    """Verify `attention.qsa` active-row early exit + 8-group bulk DMA coalescing
+    and `Qwen4ExpBackboneRP` token-sharded execution at 64 and 256 rows."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import attention, serving
+
+    rng = np.random.default_rng(991122)
+    num_pages, size = 8, 512
+    raw_pool = rng.integers(0, 256, (num_pages, size, 1, 4, 256), dtype=np.uint8) & 0x77
+    pool = jnp.asarray(raw_pool).view(jnp.float8_e4m3fn)
+    tokens = 128
+    q = jnp.asarray(rng.normal(0, 0.3, (tokens, 3, 256)), jnp.bfloat16)
+    g = jnp.asarray(rng.normal(0, 0.3, (tokens, 3, 256)), jnp.bfloat16)
+    # Only first 10 rows are live (block 0 partial: 10 < 64; block 1 empty: 0 == 0).
+    lengths = np.zeros(tokens, dtype=np.int32)
+    lengths[:10] = [64, 65, 66, 67, 132, 33, 4, 3, 2051, 512]
+    # Mix contiguous 8-group packets (0..15) and scattered groups.
+    blocks = np.zeros((tokens, 512), dtype=np.int32)
+    for r in range(10):
+        blocks[r, :16] = np.arange(16, dtype=np.int32)
+        blocks[r, 16:40] = (np.arange(24, dtype=np.int32) * 3) % 120
+        blocks[r, 40:] = np.arange(40, 512, dtype=np.int32) % 250
+    table = jnp.asarray(
+        np.tile(np.array([[1, 3, 5, 6, 7]], dtype=np.int32), (tokens, 1))
+    )
+    out128 = attention.qsa(
+        q,
+        g,
+        jnp.asarray(blocks),
+        jnp.asarray(lengths),
+        table,
+        pool,
+        main_slot=1,
+        k_scale=0.5,
+        v_scale=0.75,
+    )
+    # Compare active prefix against a compact 16-row call and verify zeroed tail rows.
+    out16 = attention.qsa(
+        q[:16],
+        g[:16],
+        jnp.asarray(blocks[:16]),
+        jnp.asarray(lengths[:16]),
+        table[:16],
+        pool,
+        main_slot=1,
+        k_scale=0.5,
+        v_scale=0.75,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out128[:16]).view(np.uint16),
+        np.asarray(out16).view(np.uint16),
+    )
+    assert np.all(np.asarray(out128[10:], np.float32) == 0.0)
+
+    # Verify RP 256-token bucket parity (both pure 256-token single-request prefill
+    # with prefix==0 and mixed 8-token decode + 248-token prefill with prefix==8).
+    reqs = 32
+    ws = (
+        jnp.asarray(rng.normal(0, 0.05, (2560, 1536)), jnp.bfloat16),
+        jnp.asarray(rng.normal(0, 0.05, (2560, 256)), jnp.bfloat16),
+        jnp.asarray(rng.normal(0, 0.05, (2560, 256)), jnp.bfloat16),
+        jnp.asarray(rng.normal(0, 0.05, (2560, 640)), jnp.bfloat16),
+        jnp.asarray(rng.normal(0, 0.05, (768, 2560)), jnp.bfloat16),
+    )
+    norms = tuple(
+        jnp.asarray(rng.normal(0, 0.1, (d,)), jnp.bfloat16)
+        for d in (256, 256, 128, 128)
+    )
+    angle = jnp.arange(4096)[:, None] * jnp.arange(32)[None, :] / 8192.0
+    trig = jnp.pad(
+        jnp.concatenate([jnp.cos(angle), jnp.sin(angle)], axis=1), ((0, 0), (0, 64))
+    ).astype(jnp.bfloat16)
+    hidden = jnp.asarray(rng.normal(0, 0.2, (256, 2560)), jnp.bfloat16)
+    ring_ids = jnp.arange(1, reqs + 1, dtype=jnp.int32)
+    rp_pool = jnp.zeros((48, 512, 1, 4, 256), jnp.float8_e4m3fn)
+    main_tab = jnp.broadcast_to(
+        jnp.array([[33, 34], [35, 36]] + [[0, 0]] * (reqs - 2), jnp.int32),
+        (reqs, 2),
+    )
+    comp_tab = jnp.broadcast_to(
+        jnp.array([[37, 38], [39, 40]] + [[0, 0]] * (reqs - 2), jnp.int32),
+        (reqs, 2),
+    )
+    for starts_list, ctx_list in (
+        ([0, 256] + [256] * (reqs - 1), [0] * reqs),
+        ([0, 4, 256] + [256] * (reqs - 2), [20, 0] + [0] * (reqs - 2)),
+    ):
+        starts = jnp.asarray(starts_list, jnp.int32)
+        context = jnp.asarray(ctx_list, jnp.int32)
+        pos_parts = []
+        for r_i in range(reqs):
+            cnt = starts_list[r_i + 1] - starts_list[r_i]
+            if cnt > 0:
+                pos_parts.append(ctx_list[r_i] + np.arange(cnt, dtype=np.int32))
+        positions = jnp.asarray(np.concatenate(pos_parts), jnp.int32)
+        with _tp8_mesh():
+            ref_pool, ref_y, ref_sel = serving.tp8_qsa_step(
+                hidden,
+                *ws,
+                *norms,
+                positions,
+                trig,
+                rp_pool,
+                starts,
+                context,
+                ring_ids,
+                main_tab.reshape(-1),
+                comp_tab.reshape(-1),
+                max_query_len=4,
+                main_slot=0,
+                compressed_slot=1,
+            )
+            shard_blocks = []
+            for r_idx in range(8):
+                p_r, q_r, g_r, l_r, rq_r, blk_r = serving.tp8_qsa_token_select_step(
+                    hidden,
+                    *ws[:4],
+                    *norms,
+                    positions,
+                    trig,
+                    rp_pool,
+                    starts,
+                    context,
+                    ring_ids,
+                    main_tab.reshape(-1),
+                    comp_tab.reshape(-1),
+                    jnp.asarray([r_idx], jnp.int32),
+                    shard_size=8,
+                    max_query_len=4,
+                    main_slot=0,
+                    compressed_slot=1,
+                )
+                shard_blocks.append(blk_r)
+                if r_idx == 0:
+                    out_pool, q_o, g_o, l_o, rq_o = p_r, q_r, g_r, l_r, rq_r
+            got_y, got_sel = serving.tp8_qsa_token_attend_step(
+                q_o,
+                g_o,
+                jnp.concatenate(shard_blocks, axis=0),
+                l_o,
+                rq_o,
+                starts,
+                context,
+                main_tab.reshape(-1),
+                out_pool,
+                ws[4],
+                max_query_len=4,
+                main_slot=0,
+            )
+        np.testing.assert_array_equal(
+            np.asarray(out_pool).view(np.uint8), np.asarray(ref_pool).view(np.uint8)
+        )
+        np.testing.assert_array_equal(np.asarray(got_sel), np.asarray(ref_sel))
+        np.testing.assert_array_equal(np.asarray(got_y), np.asarray(ref_y))

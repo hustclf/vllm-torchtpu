@@ -166,7 +166,7 @@ def replicated_token_shard_enabled() -> bool:
 
 def _token_sharded_replicated_graph_allowed(flag: str) -> bool:
     """The guards shared by every route into ``Qwen4ExpBackboneRP``."""
-    if envs.VLLM_TPU_QSA_TP8 or envs.VLLM_TPU_QSA_COMPRESSED_DCP:
+    if envs.VLLM_TPU_QSA_COMPRESSED_DCP:
         return False
     from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
         sparse_core_all_gather_offload,

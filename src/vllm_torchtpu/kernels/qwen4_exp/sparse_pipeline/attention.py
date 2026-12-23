@@ -73,6 +73,30 @@ def qsa(
         else:
             query_in, gate_in = query, gate
             lengths_in, tails_in, gathered_in = lengths, tails, gathered
+        active_rows = jnp.max(
+            jnp.where(
+                lengths_in[:padded] > 0,
+                jnp.arange(1, padded + 1, dtype=jnp.int32),
+                0,
+            )
+        )
+        active_in = jnp.broadcast_to(active_rows, (128,))
+        phys_3d = gathered_in.reshape(padded, 64, 8)
+        count_2d = jnp.minimum(jnp.maximum(lengths_in[:padded], 0) // 4, 512)[:, None]
+        pkt_end = (jnp.arange(64, dtype=jnp.int32)[None, :] + 1) * 8
+        bulk_in = (
+            (
+                (pkt_end <= count_2d)
+                & jnp.all(
+                    phys_3d[:, :, 1:]
+                    == phys_3d[:, :, :1]
+                    + jnp.arange(1, 8, dtype=jnp.int32)[None, None, :],
+                    axis=-1,
+                )
+            )
+            .astype(jnp.int32)
+            .reshape(-1)
+        )
         pf_width = _smem_row_width(padded)
         if pf_width > padded:
             lengths_in = jnp.pad(lengths_in, (0, pf_width - padded))
@@ -83,9 +107,11 @@ def qsa(
         def ring_kernel(
             lens,
             last,
+            active_ref,
             q,
             g,
             kv,
+            bulk_kv,
             carrier,
             out,
             ring,
@@ -94,6 +120,7 @@ def qsa(
             tail_sem,
         ):
             base = pl.program_id(0) * chunk
+            block_live = jnp.minimum(jnp.maximum(active_ref[0] - base, 0), chunk)
 
             def transfer_row(i, *, wait: bool):
                 slot = i % depth
@@ -110,19 +137,44 @@ def qsa(
                     def clear_tail():
                         tail_ring[slot] = jnp.zeros((2, 4, 256), pool.dtype)
 
-                @pl.loop(0, count)
-                def copy_groups(j):
-                    grp = kv[i * 512 + j]
-                    for side in range(2):
-                        dma = pltpu.make_async_copy(
-                            carrier.at[grp + (component + side) * groups],
-                            ring.at[slot, side, j],
-                            sem.at[slot],
-                        )
-                        if wait:
-                            dma.wait()
-                        else:
-                            dma.start()
+                @pl.loop(0, pl.cdiv(count, 8))
+                def copy_packets(p):
+                    j0 = pl.multiple_of(p * 8, 8)
+
+                    @pl.when(bulk_kv[i * 64 + p] != 0)
+                    def copy_bulk():
+                        grp0 = kv[i * 512 + j0]
+                        for side in range(2):
+                            dma = pltpu.make_async_copy(
+                                carrier.at[
+                                    pl.ds(grp0 + (component + side) * groups, 8)
+                                ],
+                                ring.at[slot, side, pl.ds(j0, 8)],
+                                sem.at[slot],
+                            )
+                            if wait:
+                                dma.wait()
+                            else:
+                                dma.start()
+
+                    @pl.when(bulk_kv[i * 64 + p] == 0)
+                    def copy_singles():
+                        rem = jnp.minimum(count - j0, 8)
+
+                        @pl.loop(0, rem)
+                        def copy_one(k):
+                            j = j0 + k
+                            grp = kv[i * 512 + j]
+                            for side in range(2):
+                                dma = pltpu.make_async_copy(
+                                    carrier.at[grp + (component + side) * groups],
+                                    ring.at[slot, side, j],
+                                    sem.at[slot],
+                                )
+                                if wait:
+                                    dma.wait()
+                                else:
+                                    dma.start()
 
                 @pl.when(n % 4 != 0)
                 def copy_tail():
@@ -138,51 +190,73 @@ def qsa(
                         else:
                             tdma.start()
 
-            @pl.loop(0, depth)
-            def prime(i):
-                transfer_row(i, wait=False)
+            @pl.when(block_live == 0)
+            def zero_block():
+                out[...] = jnp.zeros((chunk, 3, 256), query.dtype)
 
-            @pl.loop(0, chunk)
-            def step(i):
-                slot = i % depth
-                row = base + i
-                n = jnp.maximum(lens[row], 0)
-                transfer_row(i, wait=True)
+            @pl.when(block_live > 0)
+            def run_block():
+                @pl.when(block_live < chunk)
+                def zero_trailing():
+                    out[...] = jnp.zeros((chunk, 3, 256), query.dtype)
 
-                @pl.when(n == 0)
-                def zero_row():
-                    out[i] = jnp.zeros((3, 256), query.dtype)
+                @pl.loop(0, jnp.minimum(depth, block_live))
+                def prime(i):
+                    transfer_row(i, wait=False)
 
-                @pl.when(n > 0)
-                def attend_row():
-                    count = jnp.minimum(n // 4, 512)
-                    key, value = (
-                        ring[slot, side].reshape(2048, 256).astype(jnp.bfloat16)
-                        for side in range(2)
-                    )
-                    valid = jnp.arange(2048) < count * 4
-                    tail_kv = tuple(
-                        tail_ring[slot, side].astype(jnp.bfloat16) for side in range(2)
-                    )
-                    out[i] = _attend(
-                        q[i], g[i], key, value, valid, tail_kv, n % 4, scale, v_scale
-                    )
+                @pl.loop(0, block_live)
+                def step(i):
+                    slot = i % depth
+                    row = base + i
+                    n = jnp.maximum(lens[row], 0)
+                    transfer_row(i, wait=True)
 
-                @pl.when(i + depth < chunk)
-                def refill():
-                    transfer_row(i + depth, wait=False)
+                    @pl.when(n == 0)
+                    def zero_row():
+                        out[i] = jnp.zeros((3, 256), query.dtype)
+
+                    @pl.when(n > 0)
+                    def attend_row():
+                        count = jnp.minimum(n // 4, 512)
+                        key, value = (
+                            ring[slot, side].reshape(2048, 256).astype(jnp.bfloat16)
+                            for side in range(2)
+                        )
+                        valid = jnp.arange(2048) < count * 4
+                        tail_kv = tuple(
+                            tail_ring[slot, side].astype(jnp.bfloat16)
+                            for side in range(2)
+                        )
+                        out[i] = _attend(
+                            q[i],
+                            g[i],
+                            key,
+                            value,
+                            valid,
+                            tail_kv,
+                            n % 4,
+                            scale,
+                            v_scale,
+                        )
+
+                    @pl.when(i + depth < block_live)
+                    def refill():
+                        transfer_row(i + depth, wait=False)
 
         chunk_heads = pl.BlockSpec((chunk, 3, 256), lambda b, *_: (b, 0, 0))
         return pl.pallas_call(
             ring_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=3,
                 grid=(padded // chunk,),
                 in_specs=[
                     chunk_heads,
                     chunk_heads,
                     pl.BlockSpec(
                         (chunk * 512,), lambda b, *_: (b,), memory_space=pltpu.SMEM
+                    ),
+                    pl.BlockSpec(
+                        (chunk * 64,), lambda b, *_: (b,), memory_space=pltpu.SMEM
                     ),
                     pl.BlockSpec(memory_space=pltpu.HBM),
                 ],
@@ -199,9 +273,11 @@ def qsa(
         )(
             lengths_in,
             tails_in,
+            active_in,
             query_in,
             gate_in,
             gathered_in,
+            bulk_in,
             pool.reshape(-1, 4, 256),
         )[:tokens]
 

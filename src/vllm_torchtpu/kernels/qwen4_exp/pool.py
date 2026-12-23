@@ -175,9 +175,7 @@ def write_prefill_checkpoint(
         return pool
     values = prefill_checkpoint_history(x, starts, offsets, state_len)
     write = (offsets >= state_len) & (ids > 0)
-    return write_region(
-        pool, values.reshape(count, -1), jnp.where(write, ids, 0)
-    )
+    return write_region(pool, values.reshape(count, -1), jnp.where(write, ids, 0))
 
 
 def speculative_history_windows(
@@ -619,24 +617,25 @@ def pooled_ple_uniform(
             6:15
         ]
         out_hbm, pool_out = refs[15:17]
-        h_ref, out_ref, io_sems, x_ref, gated_ref, rows_v, conv_v, flags_r = refs[17:25]
+        h_ref, io_sems, x_ref, gated_ref, rows_v, conv_v, flags_r = refs[17:24]
         # The residual rows move between HBM and VMEM here, under the history reads
         # and the checkpoint writes, instead of as XLA copies around the call.
         h_copy = pltpu.make_async_copy(h_hbm, h_ref, io_sems.at[0])
-        out_copy = pltpu.make_async_copy(out_ref, out_hbm, io_sems.at[1])
+        out_copy = pltpu.make_async_copy(h_ref, out_hbm, io_sems.at[1])
         h_copy.start()
+        t_tile = 8 if token_count % 8 == 0 else token_count
 
-        def gate():
-            h_copy.wait()
-            v = v_ref[...]
+        def gate_tile(t_slice):
+            v = v_ref[t_slice, :]
             v_f32 = v.astype(jnp.float32)
+            kinv = kinv_ref[t_slice, :]
             for stream in range(streams):
                 cols = pl.ds(stream * width, width)
-                query = h_ref[:, cols].astype(jnp.float32)
+                query = h_ref[t_slice, cols].astype(jnp.float32)
                 dot = stream_dot(
-                    k_ref[:, cols].astype(jnp.float32),
+                    k_ref[t_slice, cols].astype(jnp.float32),
                     query,
-                    kinv_ref[:, pl.ds(stream, 1)],
+                    kinv[:, stream : stream + 1],
                     inverse_rms(query * query),
                     kw_ref[cols],
                     qw_ref[cols],
@@ -649,14 +648,24 @@ def pooled_ple_uniform(
                 normed = (
                     gated.astype(jnp.float32) * inverse_rms(product * product)
                 ) * (nw_ref[cols].astype(jnp.float32) + 1.0)
-                gated_ref[:, cols] = gated
-                x_ref[:, cols] = normed.astype(jnp.bfloat16)
+                gated_ref[t_slice, cols] = gated
+                x_ref[t_slice, cols] = normed.astype(jnp.bfloat16)
+
+        def gate():
+            h_copy.wait()
+            if t_tile == token_count:
+                gate_tile(slice(None))
+            else:
+
+                @pl.loop(0, token_count, step=t_tile)
+                def _(t0):
+                    gate_tile(pl.ds(pl.multiple_of(t0, t_tile), t_tile))
 
         def emit(t, taps, live, kept):
             # windowed_conv's terms, in the history's layout.
             flags_r[0, t] = jnp.asarray(kept).astype(jnp.int32)
             if taps is None:
-                conv_v[pl.ds(t, 1), :] = jnp.zeros((1, channels), jnp.float32)
+                conv_v[t] = jnp.zeros((g.step_rows, g.lanes), jnp.bfloat16)
                 return
             accum = None
             for tap, value in enumerate([*taps, rows_v[t]]):
@@ -664,24 +673,44 @@ def pooled_ple_uniform(
                 accum = term if accum is None else accum + term
             pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
             conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
-            conv = jnp.where(live, conv, jnp.zeros_like(conv))
-            # FP32 rows (BF16 values): a BF16 row store rewrites its packed pair.
-            conv_v[pl.ds(t, 1), :] = conv.reshape(1, channels).astype(jnp.float32)
+            conv_v[t] = jnp.where(live, conv, jnp.zeros_like(conv))
 
         def residual():
-            token = jax.lax.broadcasted_iota(jnp.int32, (token_count, 1), 0)
-            kept = jnp.zeros((token_count, 1), jnp.bool_)
-            for t in range(token_count):
-                kept = kept | ((token == t) & (flags_r[0, t] != 0))
+            r_step = 8 if g.step_rows % 8 == 0 else g.step_rows
+            epilogue_lanes = r_step * g.lanes
+            local_iota = jax.lax.broadcasted_iota(jnp.int32, (t_tile, 1), 0)
 
-            # Lane blocks keep the live values in registers (elementwise math).
-            @pl.loop(0, channels, step=_EPILOGUE_LANES)
-            def _(lane):
-                cols = pl.ds(pl.multiple_of(lane, _EPILOGUE_LANES), _EPILOGUE_LANES)
-                added = gated_ref[:, cols].astype(jnp.float32) + conv_v[:, cols]
-                out_ref[:, cols] = (
-                    h_ref[:, cols].astype(jnp.float32) + jnp.where(kept, added, 0.0)
-                ).astype(jnp.bfloat16)
+            def residual_tile(t0, t_slice):
+                kept = jnp.zeros((t_tile, 1), jnp.bool_)
+                for k in range(t_tile):
+                    kept = kept | ((local_iota == k) & (flags_r[0, t0 + k] != 0))
+
+                @pl.loop(0, g.step_rows // r_step)
+                def _(blk):
+                    r0 = pl.multiple_of(blk * r_step, r_step)
+                    lane = pl.multiple_of(blk * epilogue_lanes, epilogue_lanes)
+                    cols = pl.ds(lane, epilogue_lanes)
+                    c_tile = (
+                        conv_v[t_slice, :, :]
+                        if r_step == g.step_rows
+                        else conv_v[t_slice, pl.ds(r0, r_step), :]
+                    )
+                    added = gated_ref[t_slice, cols].astype(
+                        jnp.float32
+                    ) + c_tile.reshape(t_tile, epilogue_lanes).astype(jnp.float32)
+                    h_ref[t_slice, cols] = (
+                        h_ref[t_slice, cols].astype(jnp.float32)
+                        + jnp.where(kept, added, 0.0)
+                    ).astype(jnp.bfloat16)
+
+            if t_tile == token_count:
+                residual_tile(0, slice(None))
+            else:
+
+                @pl.loop(0, token_count, step=t_tile)
+                def _(t0):
+                    t0_aligned = pl.multiple_of(t0, t_tile)
+                    residual_tile(t0_aligned, pl.ds(t0_aligned, t_tile))
 
             out_copy.start()
 
@@ -691,7 +720,7 @@ def pooled_ple_uniform(
             x_ref,
             pool_in,
             pool_out,
-            *refs[25:],
+            *refs[24:],
             emit,
             between=gate,
             after=residual,
@@ -718,12 +747,11 @@ def pooled_ple_uniform(
             out_specs=[any_space, any_space],
             scratch_shapes=[
                 pltpu.VMEM(hidden.shape, hidden.dtype),
-                pltpu.VMEM(hidden.shape, hidden.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
                 pltpu.VMEM((token_count, g.step_rows, g.lanes), jnp.bfloat16),
-                pltpu.VMEM(hidden.shape, jnp.float32),
+                pltpu.VMEM((token_count, g.step_rows, g.lanes), jnp.bfloat16),
                 pltpu.SMEM((1, token_count), jnp.int32),
             ]
             + g.scratch(),

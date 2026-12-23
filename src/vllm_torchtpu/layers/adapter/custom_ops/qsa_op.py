@@ -352,11 +352,8 @@ def build_tp8_qsa_token_shard_op(tp_group):
     select, attend = _tp8_token_shard_ops()
 
     def run(*args, shard_index, **kwargs):
-        tokens, slots = args[0].shape[0], args[14].shape[0]
-        assert tokens % world == 0 and tokens // world > slots, (
-            f"TP8 token-sharded indexer: {tokens} tokens do not shard over "
-            f"TP {world} with more rows than {slots} request slots"
-        )
+        tokens = args[0].shape[0]
+        torch._check(tokens % world == 0)
         args = list(args)
         for index in (10, 13, 14, 15, 16, 17):
             args[index] = args[index].to(torch.int32)
@@ -386,7 +383,9 @@ def build_tp8_qsa_token_shard_op(tp_group):
             *select_args, shard_size=world, **select_kw
         )
         pool.copy_(updated)
-        blocks = _all_gather_ranks(local_blocks, tp_group).reshape(tokens, -1)
+        blocks = _all_gather_ranks(local_blocks, tp_group).reshape(
+            -1, local_blocks.shape[-1]
+        )[:tokens]
         attend_args = (
             q,
             g,
