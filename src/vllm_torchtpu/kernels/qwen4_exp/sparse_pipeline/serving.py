@@ -86,7 +86,10 @@ def _attend_mixed(
                 jnp.where(live[:, None], short_out, y[:capacity])
             )
 
-        y = jax.lax.cond(prefix > 0, _with_short, lambda: y)
+        if isinstance(prefix, jax.core.Tracer):
+            y = jax.lax.cond(prefix > 0, _with_short, lambda: y)
+        elif int(prefix) > 0:
+            y = _with_short()
         return cache, y, selected_tokens(blocks, lengths, 2048, 4)
     heads = attention.qsa(q, g, blocks, lengths, main[req], cache, **common)
     y = project_output(heads, wo, output_scale)

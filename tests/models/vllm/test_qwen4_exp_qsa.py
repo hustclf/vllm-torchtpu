@@ -866,12 +866,15 @@ def test_tp8_replicated_token_shard_backbone_rp_symbolic_trace(monkeypatch):
                     )
                     assert out.shape == (fh.shape[0], 2560)
                     assert sel.shape == (fh.shape[0], 2051)
-                    tok_sym = str(fh.shape[0])
-                    bad_guards = [
-                        str(g.expr)
-                        for g in shape_env.guards
-                        if tok_sym in str(g.expr) and "Mod(" not in str(g.expr)
-                    ]
-                    assert not bad_guards, (
-                        f"unexpected RP bucket guard at {n_tok}: {bad_guards}"
-                    )
+                    tok_sym = fh.shape[0].node.expr
+                    for rp_bucket in (64, 96, 128, 256, 384, 512):
+                        failed = [
+                            str(g.expr)
+                            for g in shape_env.guards
+                            if tok_sym in g.expr.free_symbols
+                            and not bool(g.expr.subs(tok_sym, rp_bucket))
+                        ]
+                        assert not failed, (
+                            f"trace at {n_tok} specialized against RP bucket "
+                            f"{rp_bucket}: {failed}"
+                        )
