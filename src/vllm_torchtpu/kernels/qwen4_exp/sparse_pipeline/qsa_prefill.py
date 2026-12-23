@@ -812,15 +812,6 @@ def _scheduled_prefill(
         _schedule, starts, context, segments, mask_max_len, q_rows=q_rows
     )
 
-    num_blocks = tokens // q_rows
-    block_ids = jnp.arange(num_blocks, dtype=jnp.int32)
-    aligned_plan = schedule(block_ids)
-
-    def aligned():
-        out = attend(aligned_plan, aligned=True)
-        live = (jnp.arange(tokens, dtype=jnp.int32) < starts[-1])[:, None]
-        return jnp.where(live, out, jnp.zeros_like(out))
-
     def packed():
         # Bound temporaries by the input bucket even with many short requests.
         # More fragmented inputs continue at the next window of query blocks.
@@ -853,6 +844,15 @@ def _scheduled_prefill(
         # Single-request partial buckets and q_rows-aligned multi-request
         # batches already sit at block_ids * q_rows in Q/G/blocks, so they can
         # run the VMEM-fused aligned kernel directly without gather/scatter.
+        num_blocks = tokens // q_rows
+        block_ids = jnp.arange(num_blocks, dtype=jnp.int32)
+        aligned_plan = schedule(block_ids)
+
+        def aligned():
+            out = attend(aligned_plan, aligned=True)
+            live = (jnp.arange(tokens, dtype=jnp.int32) < starts[-1])[:, None]
+            return jnp.where(live, out, jnp.zeros_like(out))
+
         in_place = (
             (starts[0] == 0)
             & (offsets[-1] <= num_blocks)
