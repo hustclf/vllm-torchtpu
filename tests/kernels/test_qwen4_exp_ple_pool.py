@@ -713,10 +713,12 @@ def test_pooled_ple_uniform_b128_vmem_budget_cpu(monkeypatch):
     call_args = captured["args"]
     vmem_bytes = 0
     for arg, spec in zip(call_args[gs.num_scalar_prefetch :], gs.in_specs, strict=True):
-        if getattr(spec, "memory_space", None) in (None, pltpu.VMEM):
+        ms_name = str(getattr(spec, "memory_space", None) or "VMEM").upper()
+        if ms_name.endswith("VMEM"):
             vmem_bytes += int(np.prod(arg.shape)) * np.dtype(arg.dtype).itemsize
     for sc in gs.scratch_shapes:
-        if getattr(sc, "memory_space", None) == pltpu.VMEM and hasattr(sc, "dtype"):
+        ms_name = str(getattr(sc, "memory_space", "")).upper()
+        if ms_name.endswith("VMEM") and hasattr(sc, "dtype"):
             dt = np.dtype(sc.dtype)
             if dt.kind in ("b", "i", "u", "f"):
                 vmem_bytes += int(np.prod(sc.shape)) * dt.itemsize
@@ -804,9 +806,16 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
 
     streams = 4
     rng = np.random.default_rng(rows * 1000 + live * 37 + buckets * 7 + channels)
-    x, weight, pool, *meta = _uniform_verify_step(
+    x, weight, fp8_pool, *meta = _uniform_verify_step(
         rng, rows, live, buckets, channels, idle
     )
+    # Use BF16 pool carrier on CPU so Mosaic interpret avoids BitcastTransform
+    # (which lacks `.indices` in JAX's CPU interpret callback).
+    bf16_raw = (
+        rng.integers(0, 256, (fp8_pool.shape[0], 192, 1, 2, 256 * 2), dtype=np.uint8)
+        & 0xBF
+    )
+    pool = jnp.asarray(bf16_raw.view(np.uint16)).view(jnp.bfloat16)
     tokens = x.shape[0]
 
     def rows_of(shape, spread=2.5):

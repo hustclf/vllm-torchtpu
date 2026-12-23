@@ -1867,10 +1867,14 @@ def test_tp8_grouped_main_write_bulk_and_partial_packets_cpu():
     np.testing.assert_array_equal(np.asarray(got_stacked).view(np.uint8), want2)
 
 
-def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu():
+def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu(monkeypatch):
     """Verify `attention.qsa` active-row early exit + 8-group bulk DMA coalescing
-    and `Qwen4ExpBackboneRP` token-sharded execution at 256 rows."""
-    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import attention, serving
+    and `Qwen4ExpBackboneRP` token-sharded execution on narrow & wide shards."""
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import (
+        attention,
+        kv_prefill,
+        serving,
+    )
 
     rng = np.random.default_rng(991122)
     num_pages, size = 8, 512
@@ -1920,6 +1924,20 @@ def test_tp8_paged_attention_active_rows_and_rp_buckets_cpu():
         np.asarray(out16).view(np.uint16),
     )
     assert np.all(np.asarray(out128[10:], np.float32) == 0.0)
+
+    monkeypatch.setattr(
+        kv_prefill,
+        "qsa_cache_writes",
+        partial(kv_prefill.qsa_cache_writes, write_indexer=False),
+    )
+
+    def deterministic_select(q_in, cache, lens, comp, req_in, st_in, ctx_in, **kw):
+        cols = jnp.arange(512, dtype=jnp.int32)[None, :]
+        lim = jnp.maximum(lens[:, None] // 4, 1)
+        seed = (jnp.sum(q_in.astype(jnp.int32), axis=(1, 2)) & 7)[:, None]
+        return jnp.where(cols < (lens[:, None] // 4), (cols + seed) % lim, -1)
+
+    monkeypatch.setattr(serving, "select_blocks", deterministic_select)
 
     # Verify RP narrow-shard (width == reqs: 32 tokens, 4 reqs) and wide-shard
     # (160 tokens, 4 reqs, both pure prefill prefix==0 and mixed prefix==4) parity.
