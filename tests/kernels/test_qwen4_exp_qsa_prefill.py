@@ -788,3 +788,76 @@ def test_stream_dma(monkeypatch, tiles):
             limit=limit,
         )
     np.testing.assert_array_equal(out, np.concatenate([x] * 3 + [x[:, :256]], axis=1))
+
+
+def test_partial_bucket_in_place_aligned_and_ranged_bitset_cpu(monkeypatch):
+    """Verify partial-bucket single-request cached prefills (e.g. 600 tokens in a
+    1024 bucket with `context > mask_max_len`) take the in-place VMEM-fused
+    `aligned()` path + `VLLM_TPU_QSA_PREFILL_BITSET_RANGED=1` and match the
+    unaligned `packed()` reference output on live rows while zeroing padding."""
+    from vllm_torchtpu import envs
+
+    rng = np.random.default_rng(20261223)
+    tokens, live_tokens, page = 1024, 600, 512
+    # Allocate 24 pages (12,288 capacity > mask_max_len=2048 -> paged=True).
+    num_pages = 24
+    pool = rng.uniform(-0.5, 0.5, (num_pages + 1, page, 1, 4, 256)).astype(
+        float8_e4m3fn
+    )
+    table = np.arange(1, num_pages + 1, dtype=np.int32)[None, :]
+    table_two = np.vstack([table, table])
+    q = rng.uniform(-0.5, 0.5, (tokens, 3, 256)).astype(bfloat16)
+    g = rng.uniform(-0.5, 0.5, (tokens, 3, 256)).astype(bfloat16)
+    wo = rng.uniform(-0.1, 0.1, (768, 2560)).astype(float8_e4m3fn)
+    out_scale = rng.uniform(0.05, 0.2, (2560,)).astype(np.float32)
+    ctx_val = 4096
+    ids = np.full((tokens, 512), -1, dtype=np.int32)
+    for r in range(tokens):
+        lim = (ctx_val + r + 1) // 4
+        ids[r, :32] = rng.integers(0, lim, size=32, dtype=np.int32)
+
+    # Shifted by 8 rows into request 1 to force `packed()` reference path.
+    shift = 8
+    q_ref = np.zeros_like(q)
+    g_ref = np.zeros_like(g)
+    ids_ref = np.full_like(ids, -1)
+    q_ref[shift : shift + live_tokens] = q[:live_tokens]
+    g_ref[shift : shift + live_tokens] = g[:live_tokens]
+    ids_ref[shift : shift + live_tokens] = ids[:live_tokens]
+
+    with pltpu.force_tpu_interpret_mode():
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", False)
+        ref_out, _ = qsa_prefill(
+            jnp.asarray(q_ref),
+            jnp.asarray(g_ref),
+            jnp.asarray(ids_ref),
+            jnp.asarray([0, shift, shift + live_tokens], jnp.int32),
+            jnp.asarray([0, ctx_val], jnp.int32),
+            jnp.asarray(table_two),
+            jnp.asarray(pool),
+            jnp.asarray(wo),
+            output_scale=jnp.asarray(out_scale),
+            mask_max_len=2048,
+            main_slot=1,
+        )
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", True)
+        got_out, _ = qsa_prefill(
+            jnp.asarray(q),
+            jnp.asarray(g),
+            jnp.asarray(ids),
+            jnp.asarray([0, live_tokens, live_tokens], jnp.int32),
+            jnp.asarray([ctx_val, 0], jnp.int32),
+            jnp.asarray(table_two),
+            jnp.asarray(pool),
+            jnp.asarray(wo),
+            output_scale=jnp.asarray(out_scale),
+            mask_max_len=2048,
+            main_slot=1,
+        )
+    np.testing.assert_allclose(
+        np.asarray(got_out[:live_tokens], np.float32),
+        np.asarray(ref_out[shift : shift + live_tokens], np.float32),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    np.testing.assert_array_equal(np.asarray(got_out[live_tokens:], np.float32), 0.0)

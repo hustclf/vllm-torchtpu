@@ -181,7 +181,7 @@ def _attention(
             words=words,
             query_block=q_rows,
             width=q_rows,
-            ranged=False,
+            ranged=None,
         )
 
     # Stream only this program's page table and tile list through SMEM.
@@ -812,10 +812,14 @@ def _scheduled_prefill(
         _schedule, starts, context, segments, mask_max_len, q_rows=q_rows
     )
 
+    num_blocks = tokens // q_rows
+    block_ids = jnp.arange(num_blocks, dtype=jnp.int32)
+    aligned_plan = schedule(block_ids)
+
     def aligned():
-        return attend(
-            schedule(jnp.arange(tokens // q_rows, dtype=jnp.int32)), aligned=True
-        )
+        out = attend(aligned_plan, aligned=True)
+        live = (jnp.arange(tokens, dtype=jnp.int32) < starts[-1])[:, None]
+        return jnp.where(live, out, jnp.zeros_like(out))
 
     def packed():
         # Bound temporaries by the input bucket even with many short requests.
@@ -846,9 +850,18 @@ def _scheduled_prefill(
         return project_output(result.reshape(tokens, 3, 256), w_o, output_scale)
 
     if tokens % q_rows == 0:
-        # If the rounded spans exactly cover a full bucket, all are aligned.
-        full = (starts[-1] - starts[0] == tokens) & (offsets[-1] * q_rows == tokens)
-        return lax.cond(full, aligned, packed)
+        # Single-request partial buckets and q_rows-aligned multi-request
+        # batches already sit at block_ids * q_rows in Q/G/blocks, so they can
+        # run the VMEM-fused aligned kernel directly without gather/scatter.
+        in_place = (
+            (starts[0] == 0)
+            & (offsets[-1] <= num_blocks)
+            & jnp.all(
+                (aligned_plan.count == 0)
+                | (aligned_plan.first == block_ids * q_rows)
+            )
+        )
+        return lax.cond(in_place, aligned, packed)
     return packed()
 
 

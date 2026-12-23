@@ -1001,7 +1001,7 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     assert cos >= 0.99995, cos
 
 
-def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
+def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
     """Run real offline TPU v7x (`tpu7x:2x2x1`, 8 TensorCores) XLA + Mosaic +
     32.00 MiB scoped-VMEM AOT compilation in a single non-xdist process across:
     1) all 9 `pooled_ple_uniform` whole-step buckets `b4..b128` (`10240` ch),
@@ -1020,9 +1020,11 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
 
     from jax.experimental import topologies
 
+    from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
 
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", True)
     topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
     dev0 = topo.devices[0]
     st = jax.ShapeDtypeStruct
@@ -1167,7 +1169,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
             st((640,), f32),
             st((2560,), f32),
         )
-        for tokens in (128, 2048):
+        for tokens in (128, 3072, 8192):
             fp8_args = (
                 st((tokens, 2560), bf16),
                 st((2560, 1536), fp8),
@@ -1202,6 +1204,45 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                 .lower(*fp8_args)
                 .compile()
             )
-            assert c_fp8 is not None
-            del c_fp8
+            fp8_sel = (*fp8_args[:5], *fp8_args[6:18], st((1,), i32), *scales[:4])
+            c_fp8_sel = (
+                jax.jit(
+                    functools.partial(
+                        serving.tp8_qsa_token_select_step,
+                        shard_size=8,
+                        max_query_len=4,
+                        main_slot=1,
+                        compressed_slot=3,
+                    ),
+                    donate_argnums=(11,),
+                )
+                .lower(*fp8_sel)
+                .compile()
+            )
+            fp8_att = (
+                st((tokens, 3, 256), bf16),
+                st((tokens, 3, 256), bf16),
+                st((tokens, 512), i32),
+                st((tokens,), i32),
+                st((tokens,), i32),
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs * cols,), i32),
+                pool_st,
+                st((768, 2560), fp8),
+                scales[4],
+            )
+            c_fp8_att = (
+                jax.jit(
+                    functools.partial(
+                        serving.tp8_qsa_token_attend_step,
+                        max_query_len=4,
+                        main_slot=1,
+                    )
+                )
+                .lower(*fp8_att)
+                .compile()
+            )
+            assert c_fp8 is not None and c_fp8_sel is not None and c_fp8_att is not None
+            del c_fp8, c_fp8_sel, c_fp8_att
         jax.clear_caches()
