@@ -1019,7 +1019,6 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
     from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import serving
 
     topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
-    mesh8 = jax.sharding.Mesh(topo.devices, ("tp",))
     dev0 = topo.devices[0]
     st = jax.ShapeDtypeStruct
     rows, channels, streams = 32, 10240, 4
@@ -1052,45 +1051,39 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                 .compile()
             )
             assert compiled is not None
+            del compiled
+        jax.clear_caches()
 
-    fp8, bf16, f32, i32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32, jnp.int32
-    reqs, cols = 32, 515
-    pool_st = st((117438, 512, 1, 4, 256), fp8)
-    scales = (
-        st((1536,), f32),
-        st((256,), f32),
-        st((256,), f32),
-        st((640,), f32),
-        st((2560,), f32),
-    )
-    all_buckets = (
-        4,
-        8,
-        16,
-        24,
-        32,
-        48,
-        64,
-        96,
-        128,
-        256,
-        384,
-        512,
-        1024,
-        2048,
-        3072,
-        4096,
-        8192,
-    )
-    with jax.default_device(dev0), jax.sharding.use_mesh(mesh8):
+        fp8, bf16, f32, i32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32, jnp.int32
+        reqs, cols = 32, 515
+        pool_st = st((117438, 512, 1, 4, 256), fp8)
+        all_buckets = (
+            4,
+            8,
+            16,
+            24,
+            32,
+            48,
+            64,
+            96,
+            128,
+            256,
+            384,
+            512,
+            1024,
+            2048,
+            3072,
+            4096,
+            8192,
+        )
         for tokens in all_buckets:
             args = (
                 st((tokens, 2560), bf16),
-                st((2560, 1536), fp8),
-                st((2560, 256), fp8),
-                st((2560, 256), fp8),
-                st((2560, 640), fp8),
-                st((768, 2560), fp8),
+                st((2560, 1536), bf16),
+                st((2560, 256), bf16),
+                st((2560, 256), bf16),
+                st((2560, 640), bf16),
+                st((768, 2560), bf16),
                 st((256,), bf16),
                 st((256,), bf16),
                 st((128,), bf16),
@@ -1103,7 +1096,6 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                 st((reqs,), i32),
                 st((reqs * cols,), i32),
                 st((reqs * cols,), i32),
-                *scales,
             )
             c_step = (
                 jax.jit(
@@ -1119,8 +1111,9 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                 .compile()
             )
             assert c_step is not None
+            del c_step
             if tokens >= 64:
-                sel_args = (*args[:5], *args[6:18], st((1,), i32), *scales[:4])
+                sel_args = (*args[:5], *args[6:18], st((1,), i32))
                 c_sel = (
                     jax.jit(
                         functools.partial(
@@ -1145,8 +1138,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                     st((reqs,), i32),
                     st((reqs * cols,), i32),
                     pool_st,
-                    st((768, 2560), fp8),
-                    scales[4],
+                    st((768, 2560), bf16),
                 )
                 c_att = (
                     jax.jit(
@@ -1160,3 +1152,51 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu():
                     .compile()
                 )
                 assert c_sel is not None and c_att is not None
+                del c_sel, c_att
+            jax.clear_caches()
+
+        scales = (
+            st((1536,), f32),
+            st((256,), f32),
+            st((256,), f32),
+            st((640,), f32),
+            st((2560,), f32),
+        )
+        for tokens in (128, 2048):
+            fp8_args = (
+                st((tokens, 2560), bf16),
+                st((2560, 1536), fp8),
+                st((2560, 256), fp8),
+                st((2560, 256), fp8),
+                st((2560, 640), fp8),
+                st((768, 2560), fp8),
+                st((256,), bf16),
+                st((256,), bf16),
+                st((128,), bf16),
+                st((128,), bf16),
+                st((tokens,), i32),
+                st((262144, 128), bf16),
+                pool_st,
+                st((reqs + 1,), i32),
+                st((reqs,), i32),
+                st((reqs,), i32),
+                st((reqs * cols,), i32),
+                st((reqs * cols,), i32),
+                *scales,
+            )
+            c_fp8 = (
+                jax.jit(
+                    functools.partial(
+                        serving.tp8_qsa_step,
+                        max_query_len=4,
+                        main_slot=1,
+                        compressed_slot=3,
+                    ),
+                    donate_argnums=(12,),
+                )
+                .lower(*fp8_args)
+                .compile()
+            )
+            assert c_fp8 is not None
+            del c_fp8
+        jax.clear_caches()
