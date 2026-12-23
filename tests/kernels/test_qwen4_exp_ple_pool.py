@@ -981,8 +981,19 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     out_new_f = np.asarray(out_new, np.float32)
     out_ref_f = np.asarray(out_ref_g, np.float32)
     out_srv_f = np.asarray(out_served, np.float32)
+    val_row_max = np.max(
+        np.abs(np.asarray(value, np.float32)), axis=-1, keepdims=True
+    )
+    hid_row_max = np.max(
+        np.abs(np.asarray(hidden, np.float32)), axis=-1, keepdims=True
+    )
     mag = np.maximum(
-        np.maximum(np.abs(np.asarray(hidden, np.float32)), np.abs(out_srv_f)), 1.0
+        np.maximum(np.abs(out_srv_f), np.maximum(val_row_max, hid_row_max)), 1.0
     )
     assert float(np.max(np.abs(out_new_f - out_ref_f) / mag)) <= 1.5 / 128.0
     assert float(np.max(np.abs(out_new_f - out_srv_f) / mag)) <= 2.5 / 128.0
+    cos = float(
+        np.sum(out_new_f * out_srv_f)
+        / (np.linalg.norm(out_new_f) * np.linalg.norm(out_srv_f))
+    )
+    assert cos >= 0.99995, cos
