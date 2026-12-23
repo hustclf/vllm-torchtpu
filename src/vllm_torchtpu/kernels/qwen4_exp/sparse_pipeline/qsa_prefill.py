@@ -958,7 +958,7 @@ def _attention_dcp(
             live = jnp.arange(_KV)[:, None] + g_start < last
             return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
 
-        heads_f32, lse_1d = _attend_block(
+        heads_flat, lse_1d = _attend_block(
             query,
             None,
             masks,
@@ -976,7 +976,7 @@ def _attention_dcp(
             dcp_rank=own_rank,
             dcp_world=dcp_world,
         )
-        out[...] = heads_f32.reshape(q_rows, nh * 256)
+        out[...] = heads_flat
         lse_out[...] = jnp.broadcast_to(lse_1d[None, :], (8, rows))
 
     head_spec = pl.BlockSpec((1, nh, q_rows, 256), lambda b, *_: (b, 0, 0, 0))

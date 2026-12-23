@@ -45,8 +45,9 @@ def _attend(
     acc += jnp.sum(p.astype(jnp.bfloat16).astype(jnp.float32) * tail_v, axis=0)
     mass = jnp.sum(prob, axis=1, keepdims=True) + jnp.sum(p, axis=0)
     if return_lse:
-        safe_mass = jnp.where(mass > 0, mass, 1.0)
-        y = jnp.where(mass > 0, acc * (v_scale / safe_mass), 0.0)
+        safe_mass = jnp.maximum(mass, 1e-30)
+        inv_mass = jnp.where(mass > 0, v_scale / safe_mass, 0.0)
+        y = acc * inv_mass
         lse = jnp.where(
             mass[:, 0] > 0,
             (high[:, 0] + jnp.log2(safe_mass[:, 0])) * math.log(2.0),

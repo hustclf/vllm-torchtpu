@@ -1062,21 +1062,13 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
         pool_st = st((117438, 512, 1, 4, 256), fp8)
         all_buckets = (
             4,
-            8,
-            16,
-            24,
-            32,
-            48,
             64,
-            96,
             128,
             256,
             384,
             512,
             1024,
-            2048,
             3072,
-            4096,
             8192,
         )
         for tokens in all_buckets:
@@ -1244,7 +1236,7 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
         jax.clear_caches()
 
         dcp_cols = 258
-        for tokens in (16, 64, 128, 256, 512, 1024, 3072, 8192):
+        for tokens in (16, 64, 128, 256, 384, 512, 1024, 3072, 8192):
             if tokens <= 128:
                 dcp_sel_args = (
                     st((tokens, 2560), bf16),

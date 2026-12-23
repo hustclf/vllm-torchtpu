@@ -119,19 +119,18 @@ def _attend_block(
     else:
         lax.cond(dense, lambda: attend_block(True), lambda: attend_block(False))
     if return_lse:
-        has_mass = mass[...] > 0
-        safe_mass = jnp.where(has_mass, mass[...], 1.0)
-        y = jnp.where(
-            has_mass[:, None],
-            acc[...].T * (v_scale / safe_mass)[:, None],
-            0.0,
+        safe_mass = jnp.maximum(mass[...], 1e-30)
+        inv_mass = jnp.where(mass[...] > 0, v_scale / safe_mass, 0.0)
+        y = acc[...].T * inv_mass[:, None]
+        y_flat = jnp.concatenate(
+            [y[h * q_rows : (h + 1) * q_rows, :] for h in range(nh)], axis=1
         )
         lse = jnp.where(
-            has_mass,
+            mass[...] > 0,
             (maximum[...] + jnp.log2(safe_mass)) * math.log(2.0),
             -jnp.inf,
         )
-        return y.reshape(nh, q_rows, 256).transpose(1, 0, 2), lse
+        return y_flat, lse
     y = acc[...].T * (v_scale / jnp.maximum(mass[...], 1e-30))[:, None]
     y = y.astype(jnp.bfloat16) * jax.nn.sigmoid(
         g[...].reshape(rows, 256).astype(jnp.float32)
