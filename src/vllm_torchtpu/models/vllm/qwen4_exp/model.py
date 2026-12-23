@@ -530,7 +530,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     decode_token_shard=(
                         not sequence_parallel and self.self_attn.decode_token_shard
                     ),
-                    return_selected=False,
+                    **(
+                        {"return_selected": False}
+                        if getattr(self.self_attn, "tp8_pipeline", False)
+                        else {}
+                    ),
                     **unprojected,
                 )[0]
             if exit_all_to_all:
