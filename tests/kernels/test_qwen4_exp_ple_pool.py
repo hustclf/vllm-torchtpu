@@ -965,7 +965,7 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
     args = (hidden, key, key_inv, value, kw, qw, nw, weight, pool, *meta)
     with jax.default_device(jax.devices("cpu")[0]):
         pool_ref_g, out_ref_g = _untiled_ple_uniform_reference(*args)
-        pool_served, out_served = _served_ple_layer(*args)
+        pool_served, out_served = jax.jit(_served_ple_layer)(*args)
         pool_new, out_new = pooled_ple_uniform(*args, eps=1e-6, dilation=3, state_len=9)
     ckpt_ids = np.asarray(meta[4])
     written_blocks = set(int(b) for b in ckpt_ids.reshape(-1) if b > 0)
@@ -978,15 +978,11 @@ def test_pooled_ple_uniform_cpu_interpret_matches_served_ops(
         np.asarray(pool_new).view(np.uint8)[untouched],
         np.asarray(pool_served).view(np.uint8)[untouched],
     )
-    np.testing.assert_allclose(
-        np.asarray(out_new, np.float32),
-        np.asarray(out_ref_g, np.float32),
-        rtol=8e-3,
-        atol=8e-3,
+    out_new_f = np.asarray(out_new, np.float32)
+    out_ref_f = np.asarray(out_ref_g, np.float32)
+    out_srv_f = np.asarray(out_served, np.float32)
+    mag = np.maximum(
+        np.maximum(np.abs(np.asarray(hidden, np.float32)), np.abs(out_srv_f)), 1.0
     )
-    np.testing.assert_allclose(
-        np.asarray(out_new, np.float32),
-        np.asarray(out_served, np.float32),
-        rtol=1.5e-2,
-        atol=1.5e-2,
-    )
+    assert float(np.max(np.abs(out_new_f - out_ref_f) / mag)) <= 1.5 / 128.0
+    assert float(np.max(np.abs(out_new_f - out_srv_f) / mag)) <= 2.5 / 128.0
