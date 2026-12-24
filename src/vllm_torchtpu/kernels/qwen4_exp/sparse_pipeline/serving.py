@@ -163,6 +163,8 @@ def _attend_mixed_dcp(
                 jnp.where(live, lengths[:capacity], 0),
                 main[req[:capacity]],
                 cache,
+                starts=jnp.minimum(starts, prefix),
+                req_table=main,
                 **common,
             )
             merged_out = out_f32.at[:capacity].set(
@@ -184,7 +186,15 @@ def _attend_mixed_dcp(
         )
         return cache, out_f32, lse_f32, sel
     out_f32, lse_f32 = attention.qsa(
-        q_pair, None, blocks, lengths, main[req], cache, **common
+        q_pair,
+        None,
+        blocks,
+        lengths,
+        main[req],
+        cache,
+        starts=jnp.minimum(starts, tokens),
+        req_table=main,
+        **common,
     )
     cache, out_f32, lse_f32 = jax.lax.optimization_barrier((cache, out_f32, lse_f32))
     return cache, out_f32, lse_f32, sel

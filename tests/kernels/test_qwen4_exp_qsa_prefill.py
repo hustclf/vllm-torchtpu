@@ -865,7 +865,8 @@ def test_partial_bucket_in_place_aligned_and_ranged_bitset_cpu(monkeypatch):
 
 @pytest.mark.parametrize("knb", [None, 16.0, 0.001])
 @pytest.mark.parametrize(
-    "tokens, aligned_single", [(384, False), (1024, False), (1024, True)]
+    "tokens, aligned_single",
+    [(384, False), (512, False), (1024, False), (1024, True)],
 )
 def test_dcp2_mixed_and_prefill_parity_vs_nondcp(tokens, aligned_single, knb):
     """2-rank DCP-2 (`dcp_rank=0` and `dcp_rank=1`) plane-major prefill + short
@@ -904,6 +905,10 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(tokens, aligned_single, knb):
         # Single prefill after 4 short tokens: exercises q_rows=128 + packed_single.
         starts = np.array([0, 4, 310, 310, 310], dtype=np.int32)
         context = np.array([10, 5201, 0, 0], dtype=np.int32)
+    elif tokens == 512:
+        # 3 short + 267 + 190 rows (3 blocks > 2): exercises q_rows=256 + packed_loop.
+        starts = np.array([0, 3, 270, 460, 460], dtype=np.int32)
+        context = np.array([10, 1900, 5201, 0], dtype=np.int32)
     else:
         # Req 0: 3 short tokens (<512, rank 1 owns 0 keys!), Req 1: straddles 2048,
         # Req 2: sparse >5200, Req 3: empty.
@@ -1042,3 +1047,179 @@ def test_dcp2_mixed_and_prefill_parity_vs_nondcp(tokens, aligned_single, knb):
             )
         np.testing.assert_array_equal(sels_dcp[0], refs[0][1])
         assert sels_dcp[1].shape == (0, 0) and refs[1][1].shape == (0, 0)
+
+
+@pytest.mark.parametrize("nh", [3, 6])
+@pytest.mark.parametrize("dcp", [None, (0, 2), (1, 2)])
+def test_qsa_lse_grouped_exact_parity_cpu(nh, dcp):
+    """Verify request-grouped `_qsa_lse_grouped` matches per-row `_qsa_lse` across:
+    - 1..4-token MTP verify windows and empty intermediate requests,
+    - a 4-token window straddling the 512-token DCP-2 page boundary (511..514),
+    - partial tails `L % 4 in {0, 1, 2, 3}` with uncommitted FP8 `NaN` bytes in HBM,
+    - 8-group `bulk8` runs + scattered single-group DMAs + duplicate GIDs,
+    - automatic fallback via `attention.qsa` when any request has `> 4` tokens."""
+    from vllm_torchtpu.kernels.qwen4_exp.qsa import _token_metadata
+    from vllm_torchtpu.kernels.qwen4_exp.sparse_pipeline import attention
+
+    rng = np.random.default_rng(20261225 + nh * 17 + (0 if dcp is None else dcp[0] + 1))
+    page, slot = 512, 1
+    pair_comp = slot * 2
+    n_reqs, cols = 6, 8
+    dcp_world = 1 if dcp is None else dcp[1]
+    dcp_rank = 0 if dcp is None else dcp[0]
+    pool = np.full((n_reqs * cols + 2, page, 1, 4, 256), np.nan, dtype=float8_e4m3fn)
+    req_table = np.zeros((n_reqs, cols), dtype=np.int32)
+    for r in range(n_reqs):
+        req_table[r] = 1 + r * cols + np.arange(cols, dtype=np.int32)
+
+    # Req 0: 4 tokens at <512 (rank 1 owns 0 keys!)
+    # Req 1: 4 tokens straddling 512 DCP-2 boundary (lengths 511, 512, 513, 514)
+    # Req 2: 0 tokens (empty slot)
+    # Req 3: 3 tokens at sparse >2500 with partial tail L % 4 == 1, 2, 3
+    # Req 4: 1 token at exact multiple of 4 (L = 2600)
+    # Req 5: 2 tokens with contiguous bulk8 + scattered tail
+    starts = np.array([0, 4, 8, 8, 11, 12, 14], dtype=np.int32)
+    context = np.array([17, 510, 0, 2500, 2599, 1200], dtype=np.int32)
+    tokens = 16
+
+    for r, sz in enumerate(np.diff(starts)):
+        if sz == 0:
+            continue
+        end = int(context[r] + sz)
+        k_tok = rng.uniform(-0.5, 0.5, (end, 256)).astype(float8_e4m3fn)
+        v_tok = rng.uniform(-0.5, 0.5, (end, 256)).astype(float8_e4m3fn)
+        for pos in range(end):
+            owner = (pos // page) % dcp_world
+            if owner != dcp_rank:
+                continue
+            p_idx = req_table[r, pos // (dcp_world * page)]
+            g_in_page = (pos % page) // 4
+            lane = pos % 4
+            pool[p_idx, pair_comp * (page // 4) + g_in_page, 0, lane] = k_tok[pos]
+            pool[p_idx, (pair_comp + 1) * (page // 4) + g_in_page, 0, lane] = v_tok[pos]
+
+    req_j, pos_j, valid_j = _token_metadata(
+        tokens, jnp.asarray(starts), jnp.asarray(context)
+    )
+    lengths_np = np.where(np.asarray(valid_j), np.asarray(pos_j) + 1, 0).astype(
+        np.int32
+    )
+    ids = np.full((tokens, 512), -1, dtype=np.int32)
+    for t in range(int(starts[-1])):
+        full_g = int(lengths_np[t]) // 4
+        if full_g <= 0:
+            continue
+        if full_g <= 512:
+            ids[t, :full_g] = np.arange(full_g, dtype=np.int32)
+        else:
+            # Mix a 16-group contiguous run (hits bulk8) with scattered Top-K groups.
+            chosen = np.concatenate(
+                [
+                    np.arange(16, dtype=np.int32),
+                    rng.choice(
+                        np.arange(16, full_g, dtype=np.int32),
+                        size=min(full_g - 16, 496),
+                        replace=False,
+                    ),
+                ]
+            )
+            ids[t, : len(chosen)] = chosen
+
+    q = rng.uniform(-0.5, 0.5, (tokens, nh, 256)).astype(bfloat16)
+    dcp_arg = None if dcp is None else (jnp.asarray([dcp_rank], jnp.int32), dcp_world)
+
+    with pltpu.force_tpu_interpret_mode():
+        ref_out, ref_lse = attention._qsa_lse(
+            jnp.asarray(q),
+            jnp.asarray(ids),
+            jnp.asarray(lengths_np),
+            jnp.asarray(req_table)[req_j],
+            jnp.asarray(pool),
+            main_slot=slot,
+            k_scale=0.5,
+            v_scale=0.75,
+            dcp=dcp_arg,
+        )
+        got_out, got_lse = attention.qsa(
+            jnp.asarray(q),
+            None,
+            jnp.asarray(ids),
+            jnp.asarray(lengths_np),
+            jnp.asarray(req_table)[req_j],
+            jnp.asarray(pool),
+            main_slot=slot,
+            k_scale=0.5,
+            v_scale=0.75,
+            dcp=dcp_arg,
+            return_lse=True,
+            starts=jnp.asarray(starts),
+            req_table=jnp.asarray(req_table),
+        )
+
+    ref_lse_np = np.asarray(ref_lse, np.float32)
+    got_lse_np = np.asarray(got_lse, np.float32)
+    np.testing.assert_array_equal(np.isneginf(got_lse_np), np.isneginf(ref_lse_np))
+    fin = np.isfinite(ref_lse_np)
+    np.testing.assert_allclose(got_lse_np[fin], ref_lse_np[fin], atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(
+        np.asarray(got_out, np.float32),
+        np.asarray(ref_out, np.float32),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+    # Also verify automatic fallback when a request has > 4 tokens (5 tokens).
+    starts_long = np.array([0, 5, 8, 8, 11, 12, 14], dtype=np.int32)
+    req_l, pos_l, valid_l = _token_metadata(
+        tokens, jnp.asarray(starts_long), jnp.asarray(context)
+    )
+    lens_long = jnp.where(np.asarray(valid_l), np.asarray(pos_l) + 1, 0).astype(
+        np.int32
+    )
+    # Commit the extra 5th token of Req 0 (`pos = 17 + 4 = 21`) into HBM.
+    owner_extra = (21 // page) % dcp_world
+    if owner_extra == dcp_rank:
+        p_extra = req_table[0, 21 // (dcp_world * page)]
+        g_extra = (21 % page) // 4
+        pool[p_extra, pair_comp * (page // 4) + g_extra, 0, 21 % 4] = 0.25
+        pool[p_extra, (pair_comp + 1) * (page // 4) + g_extra, 0, 21 % 4] = -0.25
+
+    with pltpu.force_tpu_interpret_mode():
+        fb_ref_out, fb_ref_lse = attention._qsa_lse(
+            jnp.asarray(q),
+            jnp.asarray(ids),
+            jnp.asarray(lens_long),
+            jnp.asarray(req_table)[req_l],
+            jnp.asarray(pool),
+            main_slot=slot,
+            k_scale=0.5,
+            v_scale=0.75,
+            dcp=dcp_arg,
+        )
+        fb_got_out, fb_got_lse = jax.jit(
+            partial(
+                attention.qsa,
+                main_slot=slot,
+                k_scale=0.5,
+                v_scale=0.75,
+                return_lse=True,
+            )
+        )(
+            jnp.asarray(q),
+            None,
+            jnp.asarray(ids),
+            jnp.asarray(lens_long),
+            jnp.asarray(req_table)[req_l],
+            jnp.asarray(pool),
+            dcp=dcp_arg,
+            starts=jnp.asarray(starts_long),
+            req_table=jnp.asarray(req_table),
+        )
+    np.testing.assert_array_equal(
+        np.asarray(fb_got_out).view(np.uint16),
+        np.asarray(fb_ref_out).view(np.uint16),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(fb_got_lse).view(np.uint32),
+        np.asarray(fb_ref_lse).view(np.uint32),
+    )

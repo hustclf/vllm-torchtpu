@@ -1361,6 +1361,29 @@ def test_qwen4_exp_tpu7x_offline_aot_all_c32_buckets_cpu(monkeypatch):
             )
             assert c_comb_own is not None and c_comb_full is not None
             del c_comb_own, c_comb_full
+        for nh_grp in (3, 6):
+            c_grp = (
+                jax.jit(
+                    functools.partial(
+                        serving.attention._qsa_lse_grouped,
+                        main_slot=1,
+                        k_scale=0.5,
+                        v_scale=0.75,
+                    )
+                )
+                .lower(
+                    st((128, nh_grp, 256), bf16),
+                    st((128, 512), i32),
+                    st((128,), i32),
+                    st((reqs, dcp_cols), i32),
+                    pool_st,
+                    st((reqs + 1,), i32),
+                    dcp=(st((1,), i32), 2),
+                )
+                .compile()
+            )
+            assert c_grp is not None
+            del c_grp
         jax.clear_caches()
 
         # Compile a 2-layer x 2-half SP_MICROBATCH_OVERLAP graph on the full

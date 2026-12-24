@@ -854,7 +854,7 @@ def _attend_dcp_block(
             else jnp.full((sub_rows,), -jnp.inf, jnp.float32)
         )
         mass[g] = jnp.zeros((sub_rows,), jnp.float32)
-        acc[g] = jnp.zeros((256, sub_rows), jnp.float32)
+        acc[g] = jnp.zeros((sub_rows, 256), jnp.float32)
     positions = start_position + jnp.arange(q_rows, dtype=jnp.int32)[None, :]
     bitset_shift = 31 - jnp.arange(128, dtype=jnp.int32)[:, None] // 4
     parts = _KV // 128
@@ -869,9 +869,10 @@ def _attend_dcp_block(
             for g, raw in enumerate(raws):
                 sc = jnp.where(vis3, raw * k_scales[g] - maximum[g][None, :], -jnp.inf)
                 prob = jnp.exp2(sc)
-                w = jnp.dot(
-                    value,
+                w = lax.dot_general(
                     prob.astype(jnp.bfloat16),
+                    value,
+                    (((0,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
                 mass[g] = mass[g] + jnp.sum(prob, axis=0)
@@ -883,15 +884,16 @@ def _attend_dcp_block(
             high = jnp.maximum(prev_m, jnp.max(sc, axis=0))
             safe = jnp.where(jnp.isneginf(high), 0.0, high)
             prob = jnp.exp2(sc - safe[None, :])
-            w = jnp.dot(
-                value,
+            w = lax.dot_general(
                 prob.astype(jnp.bfloat16),
+                value,
+                (((0,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
             adj = jnp.exp2(prev_m - safe)
             maximum[g] = high
             mass[g] = mass[g] * adj + jnp.sum(prob, axis=0)
-            acc[g] = acc[g] * adj[None, :] + w
+            acc[g] = acc[g] * adj[:, None] + w
 
     def step_interior(slot, _):
         tile, key, value = load_tile(slot, interior=True)
@@ -941,7 +943,7 @@ def _attend_dcp_block(
         m_g = mass[g]
         safe_m = jnp.maximum(m_g, 1e-30)
         inv_m = jnp.where(m_g > 0, v_scales[g] / safe_m, 0.0)
-        y_g = acc[g].T * inv_m[:, None]
+        y_g = acc[g] * inv_m[:, None]
         for h in range(3):
             ys.append(y_g[h * q_rows : (h + 1) * q_rows, :])
         lses.append(
@@ -1078,7 +1080,6 @@ def _attention_dcp(
             maximum,
             mass,
             acc,
-            masks,
         ):
             b = pl.program_id(0)
             pos = positions[b]
@@ -1120,10 +1121,10 @@ def _attention_dcp(
                     .astype(jnp.bfloat16)
                 )
                 if interior:
-                    return tile, k, v.T
+                    return tile, k, v
                 g_start = (tile * dcp_world + own_rank) * _KV
                 live = jnp.arange(_KV)[:, None] + g_start < last
-                return tile, jnp.where(live, k, 0), jnp.where(live, v, 0).T
+                return tile, jnp.where(live, k, 0), jnp.where(live, v, 0)
 
             @pl.when(tile_count == 0)
             def empty_block():
@@ -1132,11 +1133,10 @@ def _attention_dcp(
 
             @pl.when(tile_count > 0)
             def active_block():
-                masks[...] = compact[...]
                 transfer(0, tile_ids[0], last, wait=False)
                 heads_flat, lse_1d = _attend_dcp_block(
                     query,
-                    masks,
+                    compact,
                     pos,
                     interior_count,
                     tile_count,
@@ -1182,8 +1182,7 @@ def _attention_dcp(
                     pltpu.SemaphoreType.DMA((2, 2)),
                     pltpu.VMEM((groups, sub_rows), jnp.float32),
                     pltpu.VMEM((groups, sub_rows), jnp.float32),
-                    pltpu.VMEM((groups, 256, sub_rows), jnp.float32),
-                    pltpu.VMEM((1, words, q_rows), jnp.int32),
+                    pltpu.VMEM((groups, sub_rows, 256), jnp.float32),
                 ],
             ),
             compiler_params=pltpu.CompilerParams(
@@ -1241,7 +1240,14 @@ def _attention_dcp(
 
 def _scheduled_prefill_dcp(starts, context, tokens, mask_max_len, attend, nh):
     """Scheduled DCP-2 prefill returning (out_bf16 [T, H, 256], lse_f32 [T, H])."""
-    q_rows = 128 if (tokens <= 384 or tokens % 256 != 0) else 256
+    if tokens <= 384:
+        q_rows = 128
+    elif tokens >= 1024 and tokens % 512 == 0:
+        q_rows = 512
+    elif tokens % 256 == 0:
+        q_rows = 256
+    else:
+        q_rows = 128
     attend = partial(attend, q_rows=q_rows)
     segments = _segments(starts, context, mask_max_len, q_rows, split_mask=False)
     offsets = segments[-1]
